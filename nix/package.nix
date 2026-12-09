@@ -23,6 +23,10 @@
   pipewire,
   libdrm,
   lcms2,
+  libdisplay-info,
+  # libdisplay-info-sys 0.3 only accepts libdisplay-info < 0.4; nixpkgs keeps 0.3
+  # as libdisplay-info_0_3 since libdisplay-info moved to 0.4.
+  libdisplay-info_0_3 ? libdisplay-info,
   dbus,
   xorg ? { },
   libxcb ? xorg.libxcb,
@@ -117,8 +121,8 @@ rustPlatform.buildRustPackage {
     lockFile = ../Cargo.lock;
 
     outputHashes = {
-      "smithay-0.7.0" = "sha256-g+xL2QaNsvfTbGY0YAAkqpGe+CCBS8z509KY7dnYoXM=";
-      "smithay-drm-extras-0.1.0" = "sha256-g+xL2QaNsvfTbGY0YAAkqpGe+CCBS8z509KY7dnYoXM=";
+      "smithay-0.7.0" = "sha256-nPo/subMCvUNxsnVvcLQ58wKQI0MMUg4rkRqHpAeF9U=";
+      "smithay-drm-extras-0.1.0" = "sha256-nPo/subMCvUNxsnVvcLQ58wKQI0MMUg4rkRqHpAeF9U=";
       "rustyscript-0.12.3" = "sha256-04yZws8aY6NpyQc0F6fg7CAwYYXer7r+eFABwafP+kU=";
       # The embedded xwayland-satellite and its workspace crates (one checkout).
       "xwayland-satellite-0.8.2" = "sha256-844gZMJs14lbedTdXlaZR2E0uk5AoJHPA6Pzp3GSg6U=";
@@ -152,6 +156,7 @@ rustPlatform.buildRustPackage {
     pipewire
     libdrm
     lcms2
+    libdisplay-info_0_3
   ];
 
   cargoBuildFlags = [
