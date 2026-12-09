@@ -13,7 +13,6 @@ branch leaves this list and `integration` is rebuilt on the new `main`.
 | `fix/fifo-hidden-windows` | [#236](https://github.com/bea4dev/ShojiWM/pull/236) | The `wp_fifo_v1` barriers of a window drawn on no output (minimized, hidden) are cleared at each refresh: a client drawing while hidden in FIFO mode froze (Papier after a copy). |
 | `fix/foreign-toplevel-on-client-exit` | [#245](https://github.com/bea4dev/ShojiWM/pull/245) | A toplevel's taskbar handles close when its client disconnects, even if `space.refresh()` dropped the dead window first: no ghost button or thumbnail. |
 | `feat/cursor-capture-session` | [#246](https://github.com/bea4dev/ShojiWM/pull/246) | Cursor capture sessions (ext-image-copy-capture-v1) are kept and told where the pointer is on their output or window: a screenshot tool takes the screen under the pointer, which Wayland tells no client otherwise. |
-| `fix/plasma-stacking-order` | [#232](https://github.com/bea4dev/ShojiWM/pull/232) | Plasma window management clients get the stacking order windows are drawn in, not their creation order: a screenshot tool framing the window under the pointer no longer picks one that is behind another. |
 | `feat/keyboard-num-lock` | [#239](https://github.com/bea4dev/ShojiWM/pull/239) | `keyboard.numLock` in the global input config: Num Lock on or off when the session starts, or as it was at the end of the last one (`restore`); a keymap change keeps it. |
 | `feat/portal-external-picker` | [#238](https://github.com/bea4dev/ShojiWM/pull/238) | The ScreenCast portal runs `SHOJIWM_PORTAL_PICKER`, when it is set, instead of its own picker: the sources go to the command as JSON on its stdin, the chosen id comes back on its stdout. A desktop shows the choice in its own look. |
 | `fix/nixos-portal-service-path` | [#248](https://github.com/bea4dev/ShojiWM/pull/248) | The NixOS module uses the packaged `xdg-desktop-portal-shojiwm.service` unit instead of redefining it under `systemd.user.services`, so the portal keeps the session `PATH` instead of NixOS's minimal default. |
@@ -22,7 +21,7 @@ branch leaves this list and `integration` is rebuilt on the new `main`.
 | `fix/effect-input-texture-reuse` | [#253](https://github.com/bea4dev/ShojiWM/pull/253) | An effect input aligned to the padded canvas (a layer's mask) reuses a texture of the pipeline's pool: a new texture per frame made the next cleanup delete one the GPU still used, which the NVIDIA driver waits for with the CPU spinning. |
 | `fix/initial-preferred-scale` | [#254](https://github.com/bea4dev/ShojiWM/pull/254) | A window gets the fractional scale of the screen it opens on with its first configure, not the focused window's screen: a window opening on another screen no longer draws its first frames at the wrong scale. |
 
-Merged upstream: #184, #186, #187, #189, #192, #194, #229; `WaylandWindow.foreignToplevelId` replaces
+Merged upstream: #184, #186, #187, #189, #192, #194, #229, #232; `WaylandWindow.foreignToplevelId` replaces
 the fork's `toplevelIdentifier`. Fixed upstream in its own way: the keyboard focus change during a
 client's destruction (fbb5434), which `fix/focus-during-client-destroy` did. Closed: #191, and
 #190 left open for the investigation above.
