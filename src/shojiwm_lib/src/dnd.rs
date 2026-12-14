@@ -30,10 +30,10 @@ use smithay::{
     input::{
         Seat,
         dnd::{DnDGrab, DndAction, GrabType, Source, SourceMetadata},
-        pointer::Focus,
+        pointer::{Focus, MotionEvent},
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{IsAlive, Logical, Point, Rectangle, Serial},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
 };
 use tracing::{debug, warn};
 
@@ -691,6 +691,20 @@ impl ShojiWM {
             app_id: source_snapshot.and_then(|snapshot| snapshot.app_id),
         };
         let drag_id = self.dnd.start(drag, record);
+        // A new DnDGrab has no target until its first motion, even when
+        // the surface under the pointer matches the cached one.
+        let location = pointer.current_location();
+        self.pointer_contents = self.pointer_contents_at(location);
+        pointer.motion(
+            self,
+            self.pointer_contents.surface.clone(),
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: Duration::from(self.clock.now()).as_millis() as u32,
+            },
+        );
+        pointer.frame(self);
         self.refresh_active_drag_fields();
         debug!(drag_id, "drag started");
 
