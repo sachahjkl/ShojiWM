@@ -29,7 +29,10 @@ use smithay::{
         GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
-    reexports::wayland_server::protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
+    reexports::wayland_server::{
+        Resource,
+        protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
+    },
     utils::{Logical, Point, Rectangle},
 };
 use wayland_protocols::xdg::{
@@ -307,10 +310,10 @@ impl ToplevelDragHandler for ShojiWM {
     }
 }
 
-/// A pointer grab that moves the attached window on each motion, then
-/// hands every event to `inner` (smithay's `DnDGrab`).
+/// Moves the attached window on each motion and cancels drops with a destroyed source.
 pub(crate) struct ToplevelDragGrab<G> {
     pub inner: G,
+    pub data_source: Option<WlDataSource>,
 }
 
 impl<G: PointerGrab<ShojiWM>> PointerGrab<ShojiWM> for ToplevelDragGrab<G> {
@@ -341,6 +344,15 @@ impl<G: PointerGrab<ShojiWM>> PointerGrab<ShojiWM> for ToplevelDragGrab<G> {
         handle: &mut PointerInnerHandle<'_, ShojiWM>,
         event: &ButtonEvent,
     ) {
+        // Smithay can send a drop on release even after the client destroys the source.
+        if self
+            .data_source
+            .as_ref()
+            .is_some_and(|source| !Resource::is_alive(source))
+        {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
         self.inner.button(data, handle, event);
     }
 

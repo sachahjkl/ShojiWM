@@ -33,10 +33,10 @@ use smithay::{
     input::{
         Seat,
         dnd::{DnDGrab, DndAction, GrabType, Source, SourceMetadata},
-        pointer::Focus,
+        pointer::{Focus, MotionEvent},
     },
     reexports::wayland_server::protocol::{wl_data_source::WlDataSource, wl_surface::WlSurface},
-    utils::{IsAlive, Logical, Point, Rectangle, Serial},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
 };
 use tracing::{debug, warn};
 
@@ -669,7 +669,15 @@ impl ShojiWM {
             self.end_drag(previous, DragEndKind::Cancelled, false, position);
         }
         let grab = DnDGrab::new_pointer(&self.display_handle, start_data, tracked, seat);
-        pointer.set_grab(self, ToplevelDragGrab { inner: grab }, serial, Focus::Keep);
+        pointer.set_grab(
+            self,
+            ToplevelDragGrab {
+                inner: grab,
+                data_source: data_source.clone(),
+            },
+            serial,
+            Focus::Keep,
+        );
         if let Some(data_source) = data_source {
             self.begin_toplevel_drag(&data_source);
         }
@@ -703,6 +711,21 @@ impl ShojiWM {
             app_id: source_snapshot.and_then(|snapshot| snapshot.app_id),
         };
         let drag_id = self.dnd.start(drag, record);
+
+        // The new grab needs the current target even if pointer focus did not change.
+        let location = pointer.current_location();
+        self.pointer_contents = self.pointer_contents_at(location);
+        let under = self.pointer_contents.surface.clone();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: Duration::from(self.clock.now()).as_millis() as u32,
+            },
+        );
+        pointer.frame(self);
         self.refresh_active_drag_fields();
         debug!(drag_id, "drag started");
 
