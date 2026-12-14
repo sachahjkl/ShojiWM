@@ -3,20 +3,53 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      git-hooks,
+    }:
     let
-      lib = nixpkgs.lib;
+      inherit (nixpkgs) lib;
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
       forAllSystems = lib.genAttrs systems;
       pkgsFor = system: import nixpkgs { inherit system; };
+      preCommitChecks = forAllSystems (
+        system:
+        let
+          pkgs = pkgsFor system;
+        in
+        git-hooks.lib.${system}.run {
+          src = lib.cleanSource ./.;
+          package = pkgs.prek;
+          hooks = {
+            check-merge-conflicts.enable = true;
+            # Keep the upstream packaging files in their existing format.
+            nixfmt = {
+              enable = true;
+              files = "^flake[.]nix$";
+            };
+          };
+        }
+      );
     in
     {
+      checks = forAllSystems (system: {
+        pre-commit = preCommitChecks.${system};
+        inherit (self.packages.${system}) shojiwm;
+      });
+
+      formatter = forAllSystems (system: (pkgsFor system).nixfmt);
+
       packages = forAllSystems (
         system:
         let
@@ -55,6 +88,7 @@
         system:
         let
           pkgs = pkgsFor system;
+          preCommitCheck = preCommitChecks.${system};
           libgbm = pkgs.libgbm or pkgs.mesa;
           xwayland = pkgs.xwayland or (pkgs.xorg.xwayland or null);
           libxcb = pkgs.libxcb or pkgs.xorg.libxcb;
@@ -122,7 +156,8 @@
                 libxcb
                 xcbUtilCursor
               ]
-              ++ lib.optional (xwayland != null) xwayland;
+              ++ lib.optional (xwayland != null) xwayland
+              ++ preCommitCheck.enabledPackages;
 
             LD_LIBRARY_PATH = runtimeLibraryPath;
             GBM_BACKENDS_PATH = gbmBackendsPath;
@@ -132,7 +167,7 @@
             FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ ]; };
             RUSTY_V8_ARCHIVE = rustyV8Archive;
 
-            shellHook = ''
+            shellHook = preCommitCheck.shellHook + ''
               echo "ShojiWM development shell"
               echo "Run: cargo run --release -p shoji_wm -- --dev"
               echo "Node/npm is only needed for TypeScript checks and documentation tools."
