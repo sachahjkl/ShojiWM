@@ -263,6 +263,7 @@ fn update_icon_capture(
     }
     let bounds = bbox_from_surface_tree(&icon.surface, (0, 0));
     if bounds.size.w <= 0 || bounds.size.h <= 0 {
+        icon.captures.clear();
         return Ok(());
     }
     let context = renderer.context_id();

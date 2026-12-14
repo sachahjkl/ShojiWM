@@ -20,5 +20,8 @@ Each fix has a separate branch so upstream can review and merge it independently
   once before forwarding a drag release, outside the pointer lock. Never wait for an answer
   or assume consent. Smithay still validates the offer. If dispatch is already in progress,
   do not enter it again.
+- **A live drag icon can hide itself.** A commit that removes its buffer must discard the
+  cached picture, even if the client destroys the surface before the next frame.
+  Destruction alone keeps the last picture so a drop animation can still use it.
 
 ## File Index

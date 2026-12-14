@@ -625,16 +625,20 @@ impl CompositorHandler for ShojiWM {
                 // offset moves it relative to the pointer.
                 dnd_icon_committed = true;
                 if surface == &root {
-                    let buffer_delta = with_states(surface, |states| {
-                        states
-                            .cached_state
-                            .get::<SurfaceAttributes>()
-                            .current()
-                            .buffer_delta
-                            .take()
+                    let (buffer_delta, buffer_removed) = with_states(surface, |states| {
+                        let mut cached = states.cached_state.get::<SurfaceAttributes>();
+                        let attrs = cached.current();
+                        (
+                            attrs.buffer_delta.take(),
+                            matches!(attrs.buffer, Some(BufferAssignment::Removed)),
+                        )
                     });
                     if let Some(buffer_delta) = buffer_delta {
                         icon.offset += buffer_delta;
+                    }
+                    // The client can destroy the hidden icon before the next frame.
+                    if buffer_removed {
+                        icon.captures.clear();
                     }
                 }
             }
