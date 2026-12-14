@@ -92,12 +92,22 @@ pub struct LabelSpec {
 
 #[derive(Debug)]
 pub struct TextRasterizer {
-    font_system: FontSystem,
-    swash_cache: SwashCache,
-    async_job_sender: Option<AsyncAssetJobSender>,
+    render_mode: TextRenderMode,
     async_buffers: HashMap<u64, TimedTextBuffer>,
     async_in_flight: HashSet<u64>,
     async_missing: HashSet<u64>,
+}
+
+#[derive(Debug)]
+enum TextRenderMode {
+    Async(AsyncAssetJobSender),
+    Direct(Box<LabelRenderer>),
+}
+
+#[derive(Debug)]
+pub(super) struct LabelRenderer {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
 }
 
 #[derive(Debug, Clone)]
@@ -114,10 +124,12 @@ struct LabelMeasurer {
 
 impl TextRasterizer {
     pub fn new(async_job_sender: Option<AsyncAssetJobSender>) -> Self {
+        let render_mode = match async_job_sender {
+            Some(sender) => TextRenderMode::Async(sender),
+            None => TextRenderMode::Direct(Box::new(LabelRenderer::new())),
+        };
         Self {
-            font_system: FontSystem::new(),
-            swash_cache: SwashCache::new(),
-            async_job_sender,
+            render_mode,
             async_buffers: HashMap::new(),
             async_in_flight: HashSet::new(),
             async_missing: HashSet::new(),
@@ -149,20 +161,20 @@ impl TextRasterizer {
             });
         }
 
-        if let Some(async_job_sender) = &self.async_job_sender {
-            if self.async_missing.contains(&spec_hash) {
+        let rendered = match &mut self.render_mode {
+            TextRenderMode::Async(sender) => {
+                if !self.async_missing.contains(&spec_hash)
+                    && self.async_in_flight.insert(spec_hash)
+                {
+                    let _ = sender.send(AsyncAssetJob::Text {
+                        spec_hash,
+                        spec: spec.clone(),
+                    });
+                }
                 return None;
             }
-            if self.async_in_flight.insert(spec_hash) {
-                let _ = async_job_sender.send(AsyncAssetJob::Text {
-                    spec_hash,
-                    spec: spec.clone(),
-                });
-            }
-            return None;
-        }
-
-        let rendered = self.render_label_pixels(spec)?;
+            TextRenderMode::Direct(renderer) => renderer.render_label_pixels(spec)?,
+        };
         Some(CachedDecorationLabel {
             owner_node_id: None,
             stable_key: String::new(),
@@ -190,7 +202,47 @@ impl TextRasterizer {
         })
     }
 
-    pub fn render_label_pixels(&mut self, spec: &LabelSpec) -> Option<RenderedLabelPixels> {
+    pub fn handle_async_ready(&mut self, spec_hash: u64, width: i32, height: i32, pixels: Vec<u8>) {
+        self.async_in_flight.remove(&spec_hash);
+        self.async_missing.remove(&spec_hash);
+        self.async_buffers.insert(
+            spec_hash,
+            TimedTextBuffer {
+                buffer: MemoryRenderBuffer::from_slice(
+                    &pixels,
+                    Fourcc::Argb8888,
+                    (width, height),
+                    1,
+                    smithay::utils::Transform::Normal,
+                    None,
+                ),
+                last_used_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn handle_async_miss(&mut self, spec_hash: u64) {
+        self.async_in_flight.remove(&spec_hash);
+        self.async_missing.insert(spec_hash);
+    }
+
+    fn prune_async_buffers(&mut self) {
+        const TTL: Duration = Duration::from_secs(5);
+        let now = Instant::now();
+        self.async_buffers
+            .retain(|_, entry| now.duration_since(entry.last_used_at) <= TTL);
+    }
+}
+
+impl LabelRenderer {
+    pub(super) fn new() -> Self {
+        Self {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+        }
+    }
+
+    pub(super) fn render_label_pixels(&mut self, spec: &LabelSpec) -> Option<RenderedLabelPixels> {
         if spec.text.is_empty() || spec.rect.width <= 0 || spec.rect.height <= 0 {
             return None;
         }
@@ -328,37 +380,6 @@ impl TextRasterizer {
             height: buffer_height,
             pixels,
         })
-    }
-
-    pub fn handle_async_ready(&mut self, spec_hash: u64, width: i32, height: i32, pixels: Vec<u8>) {
-        self.async_in_flight.remove(&spec_hash);
-        self.async_missing.remove(&spec_hash);
-        self.async_buffers.insert(
-            spec_hash,
-            TimedTextBuffer {
-                buffer: MemoryRenderBuffer::from_slice(
-                    &pixels,
-                    Fourcc::Argb8888,
-                    (width, height),
-                    1,
-                    smithay::utils::Transform::Normal,
-                    None,
-                ),
-                last_used_at: Instant::now(),
-            },
-        );
-    }
-
-    pub fn handle_async_miss(&mut self, spec_hash: u64) {
-        self.async_in_flight.remove(&spec_hash);
-        self.async_missing.insert(spec_hash);
-    }
-
-    fn prune_async_buffers(&mut self) {
-        const TTL: Duration = Duration::from_secs(5);
-        let now = Instant::now();
-        self.async_buffers
-            .retain(|_, entry| now.duration_since(entry.last_used_at) <= TTL);
     }
 }
 

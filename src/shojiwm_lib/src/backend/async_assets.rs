@@ -3,8 +3,7 @@ use std::sync::mpsc;
 
 use super::{
     icon::{IconRasterizer, IconSpec},
-    text::LabelSpec,
-    text::TextRasterizer,
+    text::{LabelRenderer, LabelSpec},
 };
 
 #[derive(Debug, Clone)]
@@ -45,14 +44,14 @@ pub fn spawn_async_asset_worker(
     std::thread::Builder::new()
         .name("shojiwm-async-assets".into())
         .spawn(move || {
-            let mut text_rasterizer = TextRasterizer::new(None);
+            let mut label_renderer = LabelRenderer::new();
             let mut icon_rasterizer = IconRasterizer::new(None);
 
             while let Ok(job) = job_receiver.recv() {
                 match job {
                     AsyncAssetJob::Text { spec_hash, spec } => {
                         let result =
-                            if let Some(rendered) = text_rasterizer.render_label_pixels(&spec) {
+                            if let Some(rendered) = label_renderer.render_label_pixels(&spec) {
                                 AsyncAssetResult::TextReady {
                                     spec_hash,
                                     width: rendered.width,

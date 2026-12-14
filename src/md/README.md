@@ -24,4 +24,11 @@ Each fix has a separate branch so upstream can review and merge it independently
   cached picture, even if the client destroys the surface before the next frame.
   Destruction alone keeps the last picture so a drop animation can still use it.
 
+## Startup
+
+- **The asset worker owns the font database for label rasterization.** The compositor
+  queues labels and receives pixels. Its rasterizer must not scan system fonts:
+  no synchronous label rendering uses that database. The worker starts loading fonts
+  during startup without holding up backend initialization.
+
 ## File Index
