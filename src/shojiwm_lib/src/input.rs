@@ -1221,6 +1221,20 @@ impl ShojiWM {
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // Client requests do not inherit the focus privilege of this input event.
+        if matches!(&event, InputEvent::PointerButton { event } if event.state() == ButtonState::Released)
+            && self
+                .dnd
+                .active
+                .as_ref()
+                .is_some_and(|drag| drag.device == crate::dnd::DragDevice::Pointer)
+        {
+            debug!("dispatching ready Wayland requests before pointer drag release");
+            if self.dispatch_wayland_clients().is_ok() {
+                debug!("finished Wayland dispatch before pointer drag release");
+            }
+        }
+
         // Any focus decision made under here traces back to a key press, a
         // pointer press or a gesture — including the config's own
         // `window.focus()` from a key binding, which is dispatched synchronously

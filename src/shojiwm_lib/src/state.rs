@@ -1,8 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
-    fs,
-    os::unix::net::UnixStream,
+    fs, io,
+    os::{fd::AsFd, unix::net::UnixStream},
     process::Child,
     sync::{
         Arc,
@@ -270,6 +270,7 @@ pub struct ShojiWM {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
     pub display_handle: DisplayHandle,
+    display: Option<Display<Self>>,
 
     pub space: Space<Window>,
     /// Every xdg toplevel's window, from `new_toplevel` to `toplevel_destroyed`. The close path
@@ -1819,7 +1820,7 @@ impl ShojiWM {
         let space = Space::default();
 
         // Setup a wayland socket that will be used to accept clients
-        let socket_name = Self::init_wayland_listener(display, event_loop);
+        let socket_name = Self::init_wayland_listener(&display, event_loop);
         Self::init_runtime_scheduler(event_loop);
 
         // Get the loop signal, used to stop the event loop
@@ -1897,6 +1898,7 @@ impl ShojiWM {
         Self {
             start_time,
             display_handle: dh,
+            display: Some(display),
 
             space,
             xdg_toplevel_windows: Vec::new(),
@@ -2660,7 +2662,7 @@ impl ShojiWM {
     }
 
     fn init_wayland_listener(
-        display: Display<ShojiWM>,
+        display: &Display<Self>,
         event_loop: &mut EventLoop<'static, Self>,
     ) -> OsString {
         // Creates a new listening socket, automatically choosing the next available `wayland` socket name.
@@ -2712,43 +2714,47 @@ impl ShojiWM {
             })
             .expect("Failed to init the wayland event source.");
 
-        // You also need to add the display itself to the event loop, so that client events will be processed by wayland-server.
+        // Keep the display in ShojiWM so input can dispatch it before a drag release.
+        let display_fd = display
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("Failed to duplicate the Wayland display descriptor.");
         loop_handle
             .insert_source(
-                Generic::new(display, Interest::READ, Mode::Level),
-                |_, display, state| {
+                Generic::new(display_fd, Interest::READ, Mode::Level),
+                |_, _, state| {
                     state.record_event_source_wake("wayland-display");
-                    // Important: a readable display fd is not, by itself, proof that the TTY
-                    // backend should run full maintenance. Firefox in particular can keep this
-                    // source waking frequently under level-triggered semantics, and blindly
-                    // coupling that wake to `space.refresh()/popups.cleanup()/flush_clients()`
-                    // caused a self-amplifying CPU-heavy loop.
-                    //
-                    // We only request maintenance when `dispatch_clients()` actually consumes one
-                    // or more requests. The TTY main loop then decides when to perform the
-                    // pre-render refresh/cleanup work.
-                    // Safety: we don't drop the display
-                    let dispatched = match unsafe { display.get_mut().dispatch_clients(state) } {
-                        Ok(dispatched) => dispatched,
-                        Err(error) => {
-                            error!(
-                                error = ?error,
-                                raw_os_error = ?error.raw_os_error(),
-                                "failed to dispatch wayland client requests"
-                            );
-                            return Err(error);
-                        }
-                    };
-                    if dispatched > 0 {
-                        state.record_wayland_display_dispatched_requests(dispatched);
-                        state.request_tty_maintenance("wayland-display-requests");
-                    }
+                    state.dispatch_wayland_clients()?;
                     Ok(PostAction::Continue)
                 },
             )
             .unwrap();
 
         socket_name
+    }
+
+    pub(crate) fn dispatch_wayland_clients(&mut self) -> io::Result<()> {
+        // A request handler can call back into ShojiWM while the display is in use.
+        let Some(mut display) = self.display.take() else {
+            return Ok(());
+        };
+        let result = display.dispatch_clients(self);
+        self.display = Some(display);
+
+        let dispatched = result.inspect_err(|error| {
+            error!(
+                error = ?error,
+                raw_os_error = ?error.raw_os_error(),
+                "failed to dispatch wayland client requests"
+            );
+        })?;
+
+        // A readable display alone does not justify the cost of TTY maintenance.
+        if dispatched > 0 {
+            self.record_wayland_display_dispatched_requests(dispatched);
+            self.request_tty_maintenance("wayland-display-requests");
+        }
+        Ok(())
     }
 
     fn runtime_scheduler_interval_ms(&self, next_poll_in_ms: Option<u64>) -> u64 {

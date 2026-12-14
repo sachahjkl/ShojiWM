@@ -15,5 +15,10 @@ Each fix has a separate branch so upstream can review and merge it independently
 - **A destroyed Wayland data source cancels the drag.** The client can destroy the source on
   Escape while the button is still down. End the grab before Smithay interprets the release
   as a drop. A drag without a Wayland data source still follows its normal grab rules.
+- **A button release can race the target's answer.** The input source can run before the
+  Wayland source even when the offer response is already readable. Dispatch ready requests
+  once before forwarding a drag release, outside the pointer lock. Never wait for an answer
+  or assume consent. Smithay still validates the offer. If dispatch is already in progress,
+  do not enter it again.
 
 ## File Index
