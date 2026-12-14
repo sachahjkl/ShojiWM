@@ -1229,10 +1229,8 @@ impl ShojiWM {
                 .as_ref()
                 .is_some_and(|drag| drag.device == crate::dnd::DragDevice::Pointer)
         {
-            debug!("dispatching ready Wayland requests before pointer drag release");
-            if self.dispatch_wayland_clients().is_ok() {
-                debug!("finished Wayland dispatch before pointer drag release");
-            }
+            // Dispatch errors are logged. The grab still needs the release.
+            let _ = self.dispatch_wayland_clients();
         }
 
         // Any focus decision made under here traces back to a key press, a
