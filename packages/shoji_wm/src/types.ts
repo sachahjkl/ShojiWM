@@ -2927,6 +2927,8 @@ export interface WindowResizeHitArea {
    * （タイトルバーや左右の枠）の外縁でリサイズするためのものです。
    */
   insetPx?: MaybeSignal<number>;
+  /** Enabled sides: top = 1, bottom = 2, left = 4, right = 8. Omit for all sides. Use 0 for none. */
+  edges?: MaybeSignal<number>;
 }
 
 export interface WindowBorderInteraction {

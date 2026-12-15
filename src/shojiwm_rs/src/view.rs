@@ -399,7 +399,7 @@ impl Element {
             interaction.resize_hit_area = Some(WindowResizeHitArea {
                 edge_width: Some(edge_px),
                 corner_width: Some(corner_px),
-                inset_width: None,
+                ..WindowResizeHitArea::default()
             });
         }
         self

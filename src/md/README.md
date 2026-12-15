@@ -12,6 +12,10 @@ Each fix has a separate branch so upstream can review and merge it independently
   separately from hover, active, and middle-press handlers. This keeps hover on
   child controls and still lets the title bar run its right-press handler.
   When a right press runs its handler, consume that button's release too.
+- **Resize masks limit decoration handles.** Find the sides of the edge or
+  corner first, then apply the mask. A corner with one enabled side keeps
+  that resize direction. If no side remains, continue the normal hit test.
+  Use the same result for the cursor and the resize grab.
 
 ## Pointer drags
 

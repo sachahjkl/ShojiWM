@@ -277,6 +277,7 @@ impl ComputedDecorationTree {
         }
         self.root
             .window_border_resize_hit_area()
+            .filter(|area| area.edges != Some(ResizeEdges::empty()))
             .and_then(|area| area.edge_width)
             .map_or(0.0, |width| width.max(0) as f64)
     }
@@ -325,6 +326,7 @@ impl ComputedDecorationTree {
                     inset.raw(),
                     outset.raw(),
                     corner_width.raw(),
+                    hit_area.edges.unwrap_or_else(ResizeEdges::all),
                     point,
                 ) {
                     return DecorationHitTestResult::Resize(edges);
@@ -804,6 +806,8 @@ pub struct WindowResizeHitArea {
     /// frames whose decoration is wider than their border, such as a title
     /// bar and side borders drawn by children of the `<WindowBorder>`.
     pub inset_width: Option<i32>,
+    /// Enabled resize sides. `None` enables all sides.
+    pub edges: Option<ResizeEdges>,
 }
 
 impl WindowResizeHitArea {
@@ -811,7 +815,7 @@ impl WindowResizeHitArea {
         Self {
             edge_width: Some(width),
             corner_width: Some(width),
-            inset_width: None,
+            ..Self::default()
         }
     }
 }
@@ -3526,6 +3530,7 @@ fn hit_test_resize_edges(
     inset: i32,
     outset: i32,
     corner_width: i32,
+    enabled_edges: ResizeEdges,
     point: LayoutPoint,
 ) -> Option<ResizeEdges> {
     let inset = inset.max(0) as f64;
@@ -3589,6 +3594,7 @@ fn hit_test_resize_edges(
         }
     }
 
+    edges &= enabled_edges;
     (!edges.is_empty()).then_some(edges)
 }
 
@@ -4985,9 +4991,9 @@ mod tests {
             })
             .with_window_border_interaction(WindowBorderInteraction {
                 resize_hit_area: Some(WindowResizeHitArea {
-                    inset_width: None,
                     edge_width: Some(8),
                     corner_width: Some(14),
+                    ..WindowResizeHitArea::default()
                 }),
             })
             .with_children(vec![DecorationNode::new(DecorationNodeKind::WindowSlot)]);
@@ -5044,6 +5050,7 @@ mod tests {
                     edge_width: Some(4),
                     corner_width: Some(16),
                     inset_width: Some(8),
+                    edges: None,
                 }),
             })
             .with_children(vec![
@@ -5088,6 +5095,55 @@ mod tests {
             layout.hit_test(LogicalPoint::new(196, 96)),
             DecorationHitTestResult::Resize(ResizeEdges::BOTTOM_RIGHT)
         );
+    }
+
+    #[test]
+    fn hit_test_resize_mask_filters_edges_and_corners() {
+        use DecorationHitTestResult::{ClientArea, Move, Outside, Resize};
+
+        let layout_with_mask = |edges| {
+            let json = serde_json::json!({
+                "kind": "WindowBorder",
+                "props": {
+                    "style": { "border": { "px": 2, "color": "#ffffff" } },
+                    "interaction": {
+                        "resizeHitArea": { "edgePx": 8, "cornerPx": 14, "insetPx": 4, "edges": edges }
+                    }
+                },
+                "children": [{ "kind": "Window" }]
+            });
+            let root = bridge::decode_tree_json(&json.to_string()).expect("json should decode");
+            DecorationTree::new(root)
+                .layout(LogicalRect::new(0, 0, 100, 60))
+                .expect("layout should succeed")
+        };
+        let layout = layout_with_mask(5);
+        for (x, y, expected) in [
+            (-4, -4, Resize(ResizeEdges::TOP_LEFT)),
+            (103, -4, Resize(ResizeEdges::TOP)),
+            (-4, 63, Resize(ResizeEdges::LEFT)),
+            (103, 63, Outside),
+            (50, -4, Resize(ResizeEdges::TOP)),
+            (-4, 30, Resize(ResizeEdges::LEFT)),
+            (103, 30, Outside),
+            (99, 30, Move),
+            (96, 30, ClientArea),
+            (50, 63, Outside),
+            (50, 59, Move),
+            (50, 56, ClientArea),
+        ] {
+            assert_eq!(
+                layout.hit_test(LogicalPoint::new(x, y)),
+                expected,
+                "at ({x}, {y})"
+            );
+        }
+
+        let layout = layout_with_mask(0);
+        assert_eq!(layout.resize_hit_outset(), 0.0);
+        assert_eq!(layout.hit_test(LogicalPoint::new(-4, -4)), Outside);
+        assert_eq!(layout.hit_test(LogicalPoint::new(1, 1)), Move);
+        assert_eq!(layout.hit_test(LogicalPoint::new(4, 4)), ClientArea);
     }
 
     #[test]

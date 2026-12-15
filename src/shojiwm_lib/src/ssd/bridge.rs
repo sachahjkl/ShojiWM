@@ -8,8 +8,8 @@ use super::{
     EffectInvalidationPolicy, EffectOutsets, EffectRegion, EffectStage, ImageNode, JustifyContent,
     LabelNode, LayoutDirection, NodeTransform, NoiseKind, NoiseStage, Overflow, PaintShader,
     PointerEvents, PopupAlign, PopupCollision, PopupDismissHandlers, PopupHandlers, PopupLayer,
-    PopupMode, PopupNode, PopupPlacement, PositionOffsets, ShaderEffectNode, ShaderModule,
-    ShaderStage, ShaderUniformValue, StylePosition, TextShadow, WindowAction,
+    PopupMode, PopupNode, PopupPlacement, PositionOffsets, ResizeEdges, ShaderEffectNode,
+    ShaderModule, ShaderStage, ShaderUniformValue, StylePosition, TextShadow, WindowAction,
     WindowBorderInteraction, WindowEffectConfig, WindowEffectSlot, WindowResizeHitArea,
     WindowSourceInclude,
 };
@@ -90,6 +90,7 @@ pub struct WireResizeHitAreaFields {
     pub edge_px: Option<i32>,
     pub corner_px: Option<i32>,
     pub inset_px: Option<i32>,
+    pub edges: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -639,6 +640,7 @@ impl WireResizeHitArea {
                 edge_width: fields.edge_px,
                 corner_width: fields.corner_px,
                 inset_width: fields.inset_px,
+                edges: fields.edges.map(ResizeEdges::from_bits_truncate),
             },
         }
     }
@@ -1781,6 +1783,7 @@ mod tests {
                 edge_width: Some(8),
                 corner_width: Some(14),
                 inset_width: None,
+                edges: None,
             }
         );
         assert!(matches!(
