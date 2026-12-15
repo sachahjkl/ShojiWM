@@ -42,8 +42,15 @@ Each fix has a separate branch so upstream can review and merge it independently
   satellite selects the built-in server.
 
 - **The asset worker owns the font database for label rasterization.** The compositor
-  queues labels and receives pixels. Its rasterizer must not scan system fonts:
-  no synchronous label rendering uses that database. The worker starts loading fonts
-  during startup without holding up backend initialization.
+  queues label measurements, label pixels, and the FPS atlas. It starts with no
+  font database. A session without compositor text never opens a font. Keep the
+  last complete decoration for a new title while the client geometry stays
+  fixed. A new window can also wait for its first title. Limit either wait
+  to 80 ms. A resize or window state change advances the frame with the
+  available text pixels, even if a title is pending.
+  On Linux, use Fontconfig's sorted font list for the requested family and weight.
+  Keep the fallback fonts in that list for other scripts and emoji. Fontdb maps
+  those files instead of scanning the full inventory. If Fontconfig is unavailable,
+  use the platform database on the worker.
 
 ## File Index

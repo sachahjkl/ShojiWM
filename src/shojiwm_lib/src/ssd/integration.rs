@@ -2,7 +2,13 @@ use bumpalo::Bump;
 use hashbrown::{DefaultHashBuilder, HashMap as BumpHashMap};
 use smithay::{
     desktop::Window,
-    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
+    reexports::{
+        calloop::{
+            RegistrationToken,
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+    },
     utils::{Logical, Point, Rectangle, Size},
 };
 use std::{
@@ -25,6 +31,7 @@ const CLOSING_SNAPSHOT_DEADLINE_MARGIN_MS: u64 = 1_000;
 /// Deliberately generous: with a known duration the per-window deadline
 /// applies instead, so this only bounds genuinely broken closes.
 const CLOSING_SNAPSHOT_FALLBACK_DEADLINE_MS: u64 = 30_000;
+const LABEL_HOLD_LIMIT: Duration = Duration::from_millis(80);
 use crate::backend::{
     icon::{CachedDecorationIcon, IconSpec},
     shader_effect::CachedShaderEffect,
@@ -49,6 +56,29 @@ use super::{
 use crate::runtime_api::{
     CompositionPatch, OVERLAY_STAGE_INDEX, PAINT_STAGE_INDEX, SHADER_INPUT_STAGE_INDEX,
 };
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PendingLabelUpdate {
+    Rebuild,
+    Hold {
+        deadline: Instant,
+        timer: RegistrationToken,
+    },
+    Expired,
+    Remeasure,
+}
+
+impl PendingLabelUpdate {
+    fn needs_rebuild(self, assets_ready: bool) -> bool {
+        !matches!(self, Self::Remeasure) || assets_ready
+    }
+
+    fn cancel_timer(self, state: &ShojiWM) {
+        if let Self::Hold { timer, .. } = self {
+            state.loop_handle.remove(timer);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct CachedTreeUpdate {
@@ -437,6 +467,51 @@ fn find_decoration_node<'a>(
     node.children
         .iter()
         .find_map(|child| find_decoration_node(child, stable_id))
+}
+
+fn label_text(node: &DecorationNode) -> Option<&str> {
+    match &node.kind {
+        super::DecorationNodeKind::Label(label) => Some(&label.text),
+        _ => None,
+    }
+}
+
+fn collect_label_texts<'a>(node: &'a DecorationNode, labels: &mut Vec<&'a str>) {
+    labels.extend(label_text(node));
+    for child in &node.children {
+        collect_label_texts(child, labels);
+    }
+}
+
+fn subtree_changes_label_text(previous: &DecorationNode, next: &DecorationNode) -> bool {
+    let mut previous_labels = Vec::new();
+    let mut next_labels = Vec::new();
+    collect_label_texts(previous, &mut previous_labels);
+    collect_label_texts(next, &mut next_labels);
+    previous_labels != next_labels
+}
+
+fn update_changes_label_text(
+    previous: &DecorationNode,
+    next: Option<&DecorationNode>,
+    patches: &[CompositionPatch],
+) -> bool {
+    if let Some(next) = next {
+        return subtree_changes_label_text(previous, next);
+    }
+    patches.iter().any(|patch| {
+        let Some(next) = patch.replacement_node() else {
+            return false;
+        };
+        let Some(old) = find_decoration_node(previous, patch.node_id()) else {
+            return false;
+        };
+        match patch {
+            CompositionPatch::ReplaceNode { .. } => subtree_changes_label_text(old, next),
+            CompositionPatch::ReplaceProps { .. } => label_text(old) != label_text(next),
+            CompositionPatch::ShaderUniform { .. } => false,
+        }
+    })
 }
 
 fn find_decoration_node_mut<'a>(
@@ -2742,6 +2817,40 @@ impl ShojiWM {
         self.config_runtime.window_closed(window_id)
     }
 
+    pub(crate) fn clear_pending_label_update(&mut self, window: &Window) {
+        if let Some(update) = self.pending_label_updates.remove(window) {
+            update.cancel_timer(self);
+        }
+    }
+
+    fn hold_label_update(&mut self, window: &Window) -> bool {
+        match self.pending_label_updates.get(window) {
+            Some(PendingLabelUpdate::Hold { deadline, .. }) => return Instant::now() < *deadline,
+            Some(PendingLabelUpdate::Expired | PendingLabelUpdate::Remeasure) => return false,
+            Some(PendingLabelUpdate::Rebuild) | None => {}
+        }
+
+        let deadline = Instant::now() + LABEL_HOLD_LIMIT;
+        let pending_window = window.clone();
+        let Ok(timer) =
+            self.loop_handle
+                .insert_source(Timer::from_deadline(deadline), move |_, _, state| {
+                    if let Some(update @ PendingLabelUpdate::Hold { .. }) =
+                        state.pending_label_updates.get_mut(&pending_window)
+                    {
+                        *update = PendingLabelUpdate::Expired;
+                        state.schedule_redraw();
+                    }
+                    TimeoutAction::Drop
+                })
+        else {
+            return false;
+        };
+        self.pending_label_updates
+            .insert(window.clone(), PendingLabelUpdate::Hold { deadline, timer });
+        true
+    }
+
     pub fn refresh_window_decorations_for_output(
         &mut self,
         target_output_name: Option<&str>,
@@ -2851,6 +2960,16 @@ impl ShojiWM {
         }
         {
             timescope::scope!("ssd retain live windows");
+            let loop_handle = self.loop_handle.clone();
+            self.pending_label_updates.retain(|window, update| {
+                if windows.contains(window) {
+                    return true;
+                }
+                if let PendingLabelUpdate::Hold { timer, .. } = update {
+                    loop_handle.remove(*timer);
+                }
+                false
+            });
             self.window_decorations
                 .retain(|window, _| windows.contains(window));
             self.window_primary_output_names
@@ -3102,7 +3221,15 @@ impl ShojiWM {
                         "runtime dirty debug: refresh branch decision"
                     );
                 }
-                if !had_cached_decoration || snapshot_changed {
+                if !had_cached_decoration
+                    || snapshot_changed
+                    || self
+                        .pending_label_updates
+                        .get(&window)
+                        .is_some_and(|update| update.needs_rebuild(force_async_asset_refresh))
+                {
+                    use crate::backend::text::{begin_label_layout, label_layout_incomplete};
+
                     let started_at = Instant::now();
                     let previous_root = self.window_decorations.get(&window).map(|cached| {
                         transformed_root_rect(cached.layout.root.rect, cached.visual_transform)
@@ -3141,12 +3268,26 @@ impl ShojiWM {
                         .as_ref()
                         .map(|(managed_window, _, _)| managed_window)
                         .unwrap_or(&evaluation.managed_window);
+                    begin_label_layout();
                     let layout_client_rect = managed_client_rect_for_state(
                         &tree,
                         layout_managed_window,
                         client_rect,
                         layout_scale,
                     )?;
+                    let can_hold_labels =
+                        self.window_decorations.get(&window).is_none_or(|cached| {
+                            !cached.managed_window_animation_active
+                                && cached.client_rect == layout_client_rect
+                                && cached.layout_scale == layout_scale
+                                && cached.snapshot.rect == snapshot.rect
+                                && cached.snapshot.is_floating == snapshot.is_floating
+                                && cached.snapshot.is_maximized == snapshot.is_maximized
+                                && cached.snapshot.is_fullscreen == snapshot.is_fullscreen
+                                && cached.static_managed_window == evaluation.managed_window
+                                && cached.static_visual_transform == evaluation.transform
+                                && subtree_changes_label_text(&cached.tree.root, &tree.root)
+                        });
                     let layout_started_at = Instant::now();
                     let layout_subpixel = self
                         .window_decorations
@@ -3163,16 +3304,10 @@ impl ShojiWM {
                         .map_err(super::DecorationEvaluationError::Layout)?
                     };
                     let layout_ms = layout_started_at.elapsed().as_secs_f64() * 1000.0;
-                    push_damage_pair(
-                        &mut self.pending_decoration_damage,
-                        previous_root,
-                        transformed_root_rect(layout.root.rect, evaluation.transform),
-                    );
-                    let previous_text_buffers = self
-                        .window_decorations
-                        .get(&window)
-                        .map(|cached| cached.text_buffers.clone())
-                        .unwrap_or_default();
+                    let needs_measurement = label_layout_incomplete();
+                    if needs_measurement && can_hold_labels && self.hold_label_update(&window) {
+                        continue;
+                    }
                     let clip_started_at = Instant::now();
                     let content_clip = {
                         timescope::scope!("ssd window clip");
@@ -3199,6 +3334,11 @@ impl ShojiWM {
                     };
                     let shader_ms = shader_started_at.elapsed().as_secs_f64() * 1000.0;
                     let text_started_at = Instant::now();
+                    let previous_text_buffers = self
+                        .window_decorations
+                        .get(&window)
+                        .map(|cached| cached.text_buffers.as_slice())
+                        .unwrap_or_default();
                     let text_buffers = {
                         timescope::scope!("ssd window text buffers");
                         build_text_buffers_with_fallback(
@@ -3206,9 +3346,25 @@ impl ShojiWM {
                             &order_map,
                             window_raster_scale,
                             &mut self.text_rasterizer,
-                            &previous_text_buffers,
+                            previous_text_buffers,
                         )
                     };
+                    if label_layout_incomplete()
+                        && can_hold_labels
+                        && self.hold_label_update(&window)
+                    {
+                        continue;
+                    }
+                    self.clear_pending_label_update(&window);
+                    if needs_measurement {
+                        self.pending_label_updates
+                            .insert(window.clone(), PendingLabelUpdate::Remeasure);
+                    }
+                    push_damage_pair(
+                        &mut self.pending_decoration_damage,
+                        previous_root,
+                        transformed_root_rect(layout.root.rect, evaluation.transform),
+                    );
                     let text_ms = text_started_at.elapsed().as_secs_f64() * 1000.0;
                     let icon_started_at = Instant::now();
                     let icon_buffers = {
@@ -3608,6 +3764,18 @@ impl ShojiWM {
                             );
                         }
                         pre_advance_actions.extend(std::mem::take(&mut evaluation.actions));
+                        if update_changes_label_text(
+                            &cached.tree.root,
+                            evaluation.node.as_ref(),
+                            &evaluation.node_patches,
+                        ) {
+                            // A tab can receive a new title through another window's patch.
+                            // Request a full tree without replacing the live decoration.
+                            self.pending_label_updates
+                                .insert(window.clone(), PendingLabelUpdate::Rebuild);
+                            self.schedule_redraw();
+                            continue;
+                        }
                         if evaluation.managed_window_only {
                             if force_async_asset_refresh {
                                 // Text and icons rasterize asynchronously, and the
