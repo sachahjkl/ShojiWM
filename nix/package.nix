@@ -9,6 +9,7 @@
   libclang ? llvmPackages.libclang,
   pkg-config,
   bash,
+  fontconfig,
   wayland,
   wayland-protocols,
   libxkbcommon,
@@ -80,6 +81,7 @@ let
   runtimeBinPath =
     [
       dbus
+      fontconfig
     ]
     ++ lib.optional (xwayland != null) xwayland
     ++ lib.optional (xwaylandSatellite != null) xwaylandSatellite;

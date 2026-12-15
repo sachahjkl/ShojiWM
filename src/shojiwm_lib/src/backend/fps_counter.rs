@@ -30,7 +30,10 @@ use smithay::{
     utils::{Logical, Physical, Point, Rectangle, Scale as OutputScale, Transform},
 };
 
-use crate::backend::text::DecorationTextureElements;
+use crate::backend::{
+    async_assets::{AsyncAssetJob, AsyncAssetJobSender},
+    text::{DecorationTextureElements, load_label_fonts},
+};
 
 /// Characters the overlay can print. Two short lines ("nn.n fps", "nn.n ms")
 /// only need digits, period, space, and a tiny ASCII subset.
@@ -47,11 +50,12 @@ const FRAME_EMA_ALPHA: f32 = 0.1;
 pub struct FpsCounter {
     enabled: bool,
     atlas: Option<GlyphAtlas>,
+    atlas_requested: bool,
     per_output: BTreeMap<String, OutputState>,
 }
 
 #[derive(Debug, Clone)]
-struct GlyphAtlas {
+pub struct GlyphAtlas {
     glyphs: HashMap<char, GlyphEntry>,
     /// Logical-pixel line height to advance vertically between text rows.
     line_height_logical: i32,
@@ -89,23 +93,29 @@ impl FpsCounter {
         Self {
             enabled: false,
             atlas: None,
+            atlas_requested: false,
             per_output: BTreeMap::new(),
         }
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub fn set_enabled(&mut self, enabled: bool, worker: &AsyncAssetJobSender) {
         if self.enabled == enabled {
             return;
         }
         self.enabled = enabled;
-        if enabled && self.atlas.is_none() {
-            self.atlas = Some(build_atlas());
+        if enabled && self.atlas.is_none() && !self.atlas_requested {
+            self.atlas_requested = worker.send(AsyncAssetJob::FpsAtlas).is_ok();
         }
         if !enabled {
             // Drop timing state so re-enabling starts clean rather than
             // showing the gap that elapsed while it was off.
             self.per_output.clear();
         }
+    }
+
+    pub(crate) fn set_atlas(&mut self, atlas: GlyphAtlas) {
+        self.atlas_requested = false;
+        self.atlas = Some(atlas);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -244,8 +254,8 @@ fn emit_line(
     }
 }
 
-fn build_atlas() -> GlyphAtlas {
-    let mut font_system = FontSystem::new();
+pub(super) fn build_atlas() -> GlyphAtlas {
+    let mut font_system = load_label_fonts("monospace", 600);
     let mut swash_cache = SwashCache::new();
 
     let unique_chars: HashSet<char> = ATLAS_CHARS.chars().collect();

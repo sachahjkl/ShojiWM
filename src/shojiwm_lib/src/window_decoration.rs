@@ -510,6 +510,7 @@ impl ShojiWM {
     /// `WaylandWindowAction::FinalizeClose` once the close animation itself
     /// finishes.
     pub fn prune_window_state(&mut self, window: &Window) {
+        self.clear_pending_label_update(window);
         let window_id = self
             .window_decorations
             .get(window)

@@ -34,7 +34,7 @@ use smithay::{
 };
 
 thread_local! {
-    static LABEL_MEASURER: RefCell<LabelMeasurer> = RefCell::new(LabelMeasurer::new());
+    static LABEL_MEASUREMENTS: RefCell<LabelMeasurements> = RefCell::default();
 }
 
 #[derive(Debug, Clone)]
@@ -106,8 +106,7 @@ enum TextRenderMode {
 
 #[derive(Debug)]
 pub(super) struct LabelRenderer {
-    font_system: FontSystem,
-    swash_cache: SwashCache,
+    fonts: HashMap<(String, u16), (FontSystem, SwashCache)>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,11 +115,17 @@ struct TimedTextBuffer {
     last_used_at: Instant,
 }
 
-#[derive(Debug)]
-struct LabelMeasurer {
-    font_system: FontSystem,
-    cache: HashMap<u64, (i32, i32)>,
+#[derive(Default)]
+struct LabelMeasurements {
+    worker: Option<AsyncAssetJobSender>,
+    sizes: HashMap<u64, (i32, i32)>,
+    settled: VecDeque<u64>,
+    in_flight: HashSet<u64>,
+    layout_incomplete: bool,
 }
+
+const LABEL_SIZE_CACHE_LIMIT: usize = 512;
+const LABEL_SIZE_JOB_LIMIT: usize = 128;
 
 impl TextRasterizer {
     pub fn new(async_job_sender: Option<AsyncAssetJobSender>) -> Self {
@@ -137,6 +142,9 @@ impl TextRasterizer {
     }
 
     pub fn render_label(&mut self, spec: &LabelSpec) -> Option<CachedDecorationLabel> {
+        if spec.text.is_empty() || spec.rect.width <= 0 || spec.rect.height <= 0 {
+            return None;
+        }
         self.prune_async_buffers();
         let spec_hash = hash_label_spec(spec);
         if let Some(cached) = self.async_buffers.get_mut(&spec_hash) {
@@ -163,13 +171,21 @@ impl TextRasterizer {
 
         let rendered = match &mut self.render_mode {
             TextRenderMode::Async(sender) => {
-                if !self.async_missing.contains(&spec_hash)
-                    && self.async_in_flight.insert(spec_hash)
-                {
-                    let _ = sender.send(AsyncAssetJob::Text {
-                        spec_hash,
-                        spec: spec.clone(),
-                    });
+                if !self.async_missing.contains(&spec_hash) {
+                    if self.async_in_flight.insert(spec_hash)
+                        && sender
+                            .send(AsyncAssetJob::Text {
+                                spec_hash,
+                                spec: spec.clone(),
+                            })
+                            .is_err()
+                    {
+                        self.async_in_flight.remove(&spec_hash);
+                        self.async_missing.insert(spec_hash);
+                    } else {
+                        LABEL_MEASUREMENTS
+                            .with(|cache| cache.borrow_mut().layout_incomplete = true);
+                    }
                 }
                 return None;
             }
@@ -237,9 +253,24 @@ impl TextRasterizer {
 impl LabelRenderer {
     pub(super) fn new() -> Self {
         Self {
-            font_system: FontSystem::new(),
-            swash_cache: SwashCache::new(),
+            fonts: HashMap::new(),
         }
+    }
+
+    fn fonts_for(&mut self, spec: &LabelSpec) -> &mut (FontSystem, SwashCache) {
+        let family = spec
+            .font_family
+            .as_ref()
+            .and_then(|families| families.first());
+        let key = (
+            family.map_or_else(|| "sans-serif".to_owned(), Clone::clone),
+            parse_font_weight(spec.font_weight.as_ref()),
+        );
+        self.fonts
+            .entry(key)
+            .or_insert_with_key(|(family, weight)| {
+                (load_label_fonts(family, *weight), SwashCache::new())
+            })
     }
 
     pub(super) fn render_label_pixels(&mut self, spec: &LabelSpec) -> Option<RenderedLabelPixels> {
@@ -266,7 +297,8 @@ impl LabelRenderer {
             .unwrap_or(spec.font_size.max(1.0) + crate::ssd::DEFAULT_LABEL_LINE_GAP as f32)
             * raster_scale;
         let metrics = Metrics::new(font_size, line_height.max(1.0));
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        let (font_system, swash_cache) = self.fonts_for(spec);
+        let mut buffer = Buffer::new(font_system, metrics);
 
         let attrs = attrs_for_spec(spec);
         let alignment = alignment_for_spec(spec.text_align.as_deref());
@@ -282,9 +314,8 @@ impl LabelRenderer {
                 .map(|run| run.line_w)
                 .fold(0.0f32, f32::max)
         };
-        let width = shape(&mut buffer, &mut self.font_system, &spec.text);
+        let width = shape(&mut buffer, font_system, &spec.text);
         if spec.text_overflow.as_deref() == Some("ellipsis") && width > target_width as f32 {
-            let font_system = &mut self.font_system;
             let text = ellipsize(&spec.text, |candidate| {
                 shape(&mut buffer, font_system, candidate) <= target_width as f32
             });
@@ -312,9 +343,9 @@ impl LabelRenderer {
             let dy = (shadow.offset_y * f64::from(raster_scale)).round() as i32;
             let mut mask = vec![0f32; (buffer_width * buffer_height) as usize];
             {
-                let mut buffer = buffer.borrow_with(&mut self.font_system);
+                let mut buffer = buffer.borrow_with(font_system);
                 let full = CosmicColor::rgba(255, 255, 255, 255);
-                buffer.draw(&mut self.swash_cache, full, |x, y, w, h, color| {
+                buffer.draw(swash_cache, full, |x, y, w, h, color| {
                     let coverage = f32::from(color.a()) / 255.0;
                     for off_y in 0..h as i32 {
                         for off_x in 0..w as i32 {
@@ -354,8 +385,8 @@ impl LabelRenderer {
 
         let text_color = CosmicColor::rgba(spec.color.r, spec.color.g, spec.color.b, spec.color.a);
         {
-            let mut buffer = buffer.borrow_with(&mut self.font_system);
-            buffer.draw(&mut self.swash_cache, text_color, |x, y, w, h, color| {
+            let mut buffer = buffer.borrow_with(font_system);
+            buffer.draw(swash_cache, text_color, |x, y, w, h, color| {
                 for off_y in 0..h as i32 {
                     for off_x in 0..w as i32 {
                         let px = x + off_x;
@@ -381,32 +412,15 @@ impl LabelRenderer {
             pixels,
         })
     }
-}
-
-impl LabelMeasurer {
-    fn new() -> Self {
-        Self {
-            font_system: FontSystem::new(),
-            cache: HashMap::new(),
-        }
-    }
-
-    fn measure(&mut self, spec: &LabelSpec) -> (i32, i32) {
-        let spec_hash = hash_label_measurement_spec(spec);
-        if let Some(cached) = self.cache.get(&spec_hash).copied() {
-            return cached;
-        }
-
-        let font_size = spec.font_size.max(1.0);
-        let line_height = spec
-            .line_height
-            .unwrap_or(font_size.ceil() + crate::ssd::DEFAULT_LABEL_LINE_GAP as f32);
+    pub(super) fn measure(&mut self, spec: &LabelSpec) -> (i32, i32) {
+        let (font_size, line_height) = measurement_metrics(spec);
         let metrics = Metrics::new(font_size, line_height.max(1.0));
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        let (font_system, _) = self.fonts_for(spec);
+        let mut buffer = Buffer::new(font_system, metrics);
         let attrs = attrs_for_spec(spec);
 
         {
-            let mut buffer = buffer.borrow_with(&mut self.font_system);
+            let mut buffer = buffer.borrow_with(font_system);
             buffer.set_size(None, None);
             buffer.set_wrap(Wrap::None);
             buffer.set_text(&spec.text, &attrs, Shaping::Advanced, None);
@@ -427,13 +441,90 @@ impl LabelMeasurer {
             .unwrap_or(line_height.ceil() as i32)
             .max(1);
 
-        self.cache.insert(spec_hash, (width, height));
         (width, height)
     }
 }
 
+#[allow(unused_variables)]
+pub(super) fn load_label_fonts(family: &str, weight: u16) -> FontSystem {
+    #[cfg(target_os = "linux")]
+    if let Some(font_system) = super::label_fonts_linux::load(family, weight) {
+        return font_system;
+    }
+    FontSystem::new()
+}
+
+fn measurement_metrics(spec: &LabelSpec) -> (f32, f32) {
+    let font_size = spec.font_size.max(1.0);
+    let line_height = spec
+        .line_height
+        .unwrap_or(font_size.ceil() + crate::ssd::DEFAULT_LABEL_LINE_GAP as f32);
+    (font_size, line_height)
+}
+
+pub(crate) fn set_label_measurement_worker(worker: AsyncAssetJobSender) {
+    LABEL_MEASUREMENTS.with(|cache| {
+        *cache.borrow_mut() = LabelMeasurements {
+            worker: Some(worker),
+            ..LabelMeasurements::default()
+        };
+    });
+}
+
+pub(crate) fn receive_label_measurement(spec_hash: u64, size: (i32, i32)) {
+    LABEL_MEASUREMENTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.in_flight.remove(&spec_hash);
+        if cache.sizes.insert(spec_hash, size).is_none() {
+            cache.settled.push_back(spec_hash);
+        }
+        if cache.settled.len() > LABEL_SIZE_CACHE_LIMIT {
+            let oldest = cache.settled.pop_front().unwrap();
+            cache.sizes.remove(&oldest);
+        }
+    });
+}
+
+pub(crate) fn begin_label_layout() {
+    LABEL_MEASUREMENTS.with(|cache| cache.borrow_mut().layout_incomplete = false);
+}
+
+pub(crate) fn label_layout_incomplete() -> bool {
+    LABEL_MEASUREMENTS.with(|cache| cache.borrow().layout_incomplete)
+}
+
 pub fn measure_label_intrinsic(spec: &LabelSpec) -> (i32, i32) {
-    LABEL_MEASURER.with(|measurer| measurer.borrow_mut().measure(spec))
+    let (font_size, line_height) = measurement_metrics(spec);
+    if spec.text.is_empty() {
+        return (1, line_height.ceil().max(1.0) as i32);
+    }
+    let spec_hash = hash_label_measurement_spec(spec);
+    LABEL_MEASUREMENTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(&size) = cache.sizes.get(&spec_hash) {
+            return size;
+        }
+        if let Some(worker) = &cache.worker {
+            if cache.in_flight.len() < LABEL_SIZE_JOB_LIMIT && !cache.in_flight.contains(&spec_hash)
+            {
+                if worker
+                    .send(AsyncAssetJob::MeasureText {
+                        spec_hash,
+                        spec: spec.clone(),
+                    })
+                    .is_ok()
+                {
+                    cache.in_flight.insert(spec_hash);
+                } else {
+                    cache.worker = None;
+                }
+            }
+            cache.layout_incomplete |= cache.worker.is_some();
+        }
+        // Callers can calculate a draft, but the live decoration waits for the worker.
+        let width = (spec.text.chars().count() as f32 * font_size * 0.6).ceil();
+        (width.max(1.0) as i32, line_height.ceil().max(1.0) as i32)
+    })
 }
 
 /// The longest prefix of `text` that `fits` with "…" after it (just "…"
@@ -1003,7 +1094,10 @@ fn intersect_logical_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{LabelSpec, blur_mask, ellipsize, grow_mask, shadow_overflow};
+    use super::{
+        AsyncAssetJob, LabelSpec, blur_mask, ellipsize, grow_mask, measure_label_intrinsic,
+        receive_label_measurement, set_label_measurement_worker, shadow_overflow,
+    };
     use crate::ssd::{Color, LogicalRect, TextShadow};
 
     fn at_most(chars: usize) -> impl FnMut(&str) -> bool {
@@ -1025,6 +1119,47 @@ mod tests {
             text_shadow: shadow,
             raster_scale,
         }
+    }
+
+    #[test]
+    fn label_measurement_queues_once_and_uses_the_workers_size() {
+        let (sender, jobs) = std::sync::mpsc::channel();
+        set_label_measurement_worker(sender);
+        let mut spec = spec_with_shadow(None, 1.0);
+        let estimate = measure_label_intrinsic(&spec);
+        let AsyncAssetJob::MeasureText {
+            spec_hash,
+            spec: job,
+        } = jobs.try_recv().unwrap()
+        else {
+            panic!("expected a measurement job");
+        };
+        assert_eq!(job.text, spec.text);
+        assert_eq!(measure_label_intrinsic(&spec), estimate);
+        assert!(jobs.try_recv().is_err());
+        receive_label_measurement(spec_hash, (101, 19));
+        assert_eq!(measure_label_intrinsic(&spec), (101, 19));
+        spec.text.clear();
+        assert_eq!(measure_label_intrinsic(&spec).0, 1);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn finished_label_sizes_evict_the_oldest_measurements() {
+        let (sender, _) = std::sync::mpsc::channel();
+        set_label_measurement_worker(sender);
+        for key in 0..=super::LABEL_SIZE_CACHE_LIMIT as u64 {
+            receive_label_measurement(key, (12, 18));
+        }
+        super::LABEL_MEASUREMENTS.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.sizes.len(), super::LABEL_SIZE_CACHE_LIMIT);
+            assert!(!cache.sizes.contains_key(&0));
+            assert_eq!(
+                cache.sizes[&(super::LABEL_SIZE_CACHE_LIMIT as u64)],
+                (12, 18)
+            );
+        });
     }
 
     #[test]

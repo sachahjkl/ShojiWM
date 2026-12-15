@@ -14,6 +14,8 @@ pub mod hdr_cursor;
 pub mod hdr_pipeline;
 pub mod icon;
 pub mod image_copy_capture_render;
+#[cfg(target_os = "linux")]
+mod label_fonts_linux;
 pub mod lock_scene;
 pub mod overlay;
 pub mod paint;

@@ -118,7 +118,7 @@ use crate::runtime_workspace::RuntimeWorkspaceConfigUpdate;
 use crate::ssd::{
     BackgroundEffectConfig, DecorationInteractionSnapshot, DecorationInteractionTarget,
     DecorationPointerMoveAsyncInvocation, LogicalPoint, LogicalRect,
-    ManagedWindowAnimationSnapshot, OutputModeSnapshot, OutputPositionSnapshot,
+    ManagedWindowAnimationSnapshot, OutputModeSnapshot, OutputPositionSnapshot, PendingLabelUpdate,
     RuntimeEventConfigUpdate, WaylandOutputSnapshot, WaylandWindowSnapshot, WindowDecorationState,
     WindowPositionSnapshot,
 };
@@ -128,7 +128,7 @@ use crate::xwayland_satellite::{
 };
 use crate::{
     backend::{
-        async_assets::{AsyncAssetResult, spawn_async_asset_worker},
+        async_assets::{AsyncAssetJobSender, AsyncAssetResult, spawn_async_asset_worker},
         icon::IconRasterizer,
         snapshot::{ClosingWindowSnapshot, LiveWindowSnapshot},
         text::TextRasterizer,
@@ -602,6 +602,8 @@ pub struct ShojiWM {
     pub power: crate::power::PowerState,
     pub suggested_window_offset: Option<(i32, i32)>,
     pub async_asset_dirty: bool,
+    pub(crate) pending_label_updates: HashMap<Window, PendingLabelUpdate>,
+    async_asset_job_sender: AsyncAssetJobSender,
     pub configured_background_effect: Option<BackgroundEffectConfig>,
     pub configured_layer_effects: HashMap<String, crate::ssd::WindowEffectConfig>,
     pub configured_popup_effects: HashMap<String, crate::ssd::WindowEffectConfig>,
@@ -1848,12 +1850,17 @@ impl ShojiWM {
 
         let (async_asset_tx, async_asset_rx) = channel();
         let async_asset_job_sender = spawn_async_asset_worker(async_asset_tx);
+        crate::backend::text::set_label_measurement_worker(async_asset_job_sender.clone());
         event_loop
             .handle()
             .insert_source(async_asset_rx, |event, _, state| match event {
                 ChannelEvent::Msg(result) => {
                     let mut should_redraw = false;
                     match result {
+                        AsyncAssetResult::TextMeasured { spec_hash, size } => {
+                            crate::backend::text::receive_label_measurement(spec_hash, size);
+                            should_redraw = true;
+                        }
                         AsyncAssetResult::TextReady {
                             spec_hash,
                             width,
@@ -1866,7 +1873,8 @@ impl ShojiWM {
                             should_redraw = true;
                         }
                         AsyncAssetResult::TextMissing { spec_hash } => {
-                            state.text_rasterizer.handle_async_miss(spec_hash)
+                            state.text_rasterizer.handle_async_miss(spec_hash);
+                            should_redraw = true;
                         }
                         AsyncAssetResult::IconReady {
                             spec_hash,
@@ -1881,6 +1889,10 @@ impl ShojiWM {
                         }
                         AsyncAssetResult::IconMissing { spec_hash } => {
                             state.icon_rasterizer.handle_async_miss(spec_hash)
+                        }
+                        AsyncAssetResult::FpsAtlas(atlas) => {
+                            state.fps_counter.set_atlas(atlas);
+                            state.schedule_redraw();
                         }
                     }
                     if should_redraw {
@@ -2093,6 +2105,8 @@ impl ShojiWM {
             power: Default::default(),
             suggested_window_offset: None,
             async_asset_dirty: false,
+            pending_label_updates: HashMap::new(),
+            async_asset_job_sender: async_asset_job_sender.clone(),
             configured_background_effect: None,
             configured_layer_effects: HashMap::new(),
             configured_popup_effects: HashMap::new(),
@@ -4343,7 +4357,8 @@ impl ShojiWM {
         update: Option<crate::runtime_debug::RuntimeDebugConfigUpdate>,
     ) {
         if let Some(update) = update {
-            self.fps_counter.set_enabled(update.fps_counter);
+            self.fps_counter
+                .set_enabled(update.fps_counter, &self.async_asset_job_sender);
             crate::profiler::set_enabled(update.profile);
             self.set_damage_blink_runtime(update.damage_blink);
         }
