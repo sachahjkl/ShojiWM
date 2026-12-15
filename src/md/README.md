@@ -26,6 +26,10 @@ Each fix has a separate branch so upstream can review and merge it independently
 
 ## Startup
 
+- **A Wayland-only session needs no X11 server.** Disable both the satellite and
+  built-in XWayland before either can reserve an X11 socket. Disabling only the
+  satellite selects the built-in server.
+
 - **The asset worker owns the font database for label rasterization.** The compositor
   queues labels and receives pixels. Its rasterizer must not scan system fonts:
   no synchronous label rendering uses that database. The worker starts loading fonts

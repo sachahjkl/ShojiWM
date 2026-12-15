@@ -159,7 +159,7 @@ fn run_with_args(
 
     info!(?backend, runtime = launcher.name(), "starting shoji_wm");
     let boot = RuntimeBoot::new(launcher, &args);
-    let result = backend.run(boot);
+    let result = backend.run(boot, args.no_xwayland);
     profiler::dump_if_enabled("shutdown");
     if let Err(error) = &result {
         // `run` prints it to stderr too, but only after the log writer is gone; a session
