@@ -697,6 +697,8 @@ export interface ComponentProps {
   onActiveChange?: InteractionChangeHandler;
   /** Called when the middle button is pressed on the node (a tab closes, as in a browser). / 中ボタンが押されたとき呼ばれます。 */
   onMiddleClick?: () => void;
+  /** Called when the right button is pressed on the node. / 右ボタンが押されたとき呼ばれます。 */
+  onRightClick?: () => void;
 }
 
 export type Component<TProps extends ComponentProps = ComponentProps> = (

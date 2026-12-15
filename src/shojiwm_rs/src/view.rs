@@ -182,6 +182,7 @@ pub struct Element {
     on_hover_change: Option<Rc<dyn Fn(bool)>>,
     on_active_change: Option<Rc<dyn Fn(bool)>>,
     on_middle_click: Option<Rc<dyn Fn()>>,
+    on_right_click: Option<Rc<dyn Fn()>>,
     paint: Option<Box<PaintShader>>,
     overlay: Option<Box<PaintShader>>,
     children: Vec<Child>,
@@ -197,6 +198,7 @@ impl Element {
             on_hover_change: None,
             on_active_change: None,
             on_middle_click: None,
+            on_right_click: None,
             paint: None,
             overlay: None,
             children: Vec::new(),
@@ -450,6 +452,12 @@ impl Element {
     /// Runs `f` on a press of the middle button over the node (a tab closes, as in a browser).
     pub fn on_middle_click(mut self, f: impl Fn() + 'static) -> Self {
         self.on_middle_click = Some(Rc::new(f));
+        self
+    }
+
+    /// Runs `f` on a press of the right button over the node.
+    pub fn on_right_click(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_right_click = Some(Rc::new(f));
         self
     }
 }
@@ -1021,6 +1029,9 @@ impl MountedNode {
         if let Some(handler) = &element.on_middle_click {
             context.register_handler(format!("{id}#middle_click"), handler.clone());
         }
+        if let Some(handler) = &element.on_right_click {
+            context.register_handler(format!("{id}#right_click"), handler.clone());
+        }
         if let ElementKind::Popup {
             popup, callbacks, ..
         } = &element.kind
@@ -1220,6 +1231,10 @@ impl MountedNode {
                 .on_middle_click
                 .as_ref()
                 .map(|_| format!("{id}#middle_click")),
+            right_click: element
+                .on_right_click
+                .as_ref()
+                .map(|_| format!("{id}#right_click")),
         };
         let window_border_interaction = match &element.kind {
             ElementKind::WindowBorder { interaction } => *interaction,

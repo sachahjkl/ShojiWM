@@ -194,7 +194,7 @@ function serializeProps(
       continue;
     }
 
-    if (key === "onMiddleClick") {
+    if (key === "onMiddleClick" || key === "onRightClick") {
       serialized[key] = serializeRuntimeHandler(
         value,
         context,

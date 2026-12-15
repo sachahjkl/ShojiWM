@@ -6,6 +6,13 @@ The default runtime embeds TypeScript. Other runtimes use the same interface wit
 The fork's [integration branch](../../FORK.md) combines pending upstream changes.
 Each fix has a separate branch so upstream can review and merge it independently.
 
+## Decoration input
+
+- **A title bar can open a menu on right press.** Find its right-press handler
+  separately from hover, active, and middle-press handlers. This keeps hover on
+  child controls and still lets the title bar run its right-press handler.
+  When a right press runs its handler, consume that button's release too.
+
 ## Pointer drags
 
 - **The first drop target belongs to the new pointer grab.** The motion that starts a file

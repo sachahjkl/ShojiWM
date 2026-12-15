@@ -370,10 +370,30 @@ impl ComputedDecorationTree {
     ) -> Vec<DecorationInteractionTarget> {
         let point = self.root.frame.layout_point(x, y);
         match popup::popup_hit(&self.root, point) {
-            Some(hit) => popup::hover_chain(&hit, point),
-            None => find_interaction_target(&self.root, point)
+            Some(hit) => popup::hover_chain(&hit, point)
                 .into_iter()
+                .filter(|target| target.handlers.has_tracked_handler())
                 .collect(),
+            None => find_interaction_target(
+                &self.root,
+                point,
+                DecorationInteractionHandlers::has_tracked_handler,
+            )
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    fn right_click_handler_at(&self, x: f64, y: f64) -> Option<String> {
+        let point = self.root.frame.layout_point(x, y);
+        match popup::popup_hit(&self.root, point) {
+            Some(hit) => popup::hover_chain(&hit, point)
+                .into_iter()
+                .find_map(|target| target.handlers.right_click),
+            None => find_interaction_target(&self.root, point, |handlers| {
+                handlers.right_click.is_some()
+            })
+            .and_then(|target| target.handlers.right_click),
         }
     }
 
@@ -736,12 +756,14 @@ pub struct DecorationInteractionHandlers {
     pub active_change: Option<DecorationStateChangeHandler>,
     /// The runtime handler of `onMiddleClick`: a press of the middle button on the node.
     pub middle_click: Option<String>,
+    /// The runtime handler of `onRightClick`: a press of the right button on the node.
+    pub right_click: Option<String>,
     /// `<Popup>` nodes only.
     pub popup: Option<Box<popup::PopupHandlers>>,
 }
 
 impl DecorationInteractionHandlers {
-    fn has_any(&self) -> bool {
+    fn has_tracked_handler(&self) -> bool {
         self.hover_change.is_some() || self.active_change.is_some() || self.middle_click.is_some()
     }
 }
@@ -3439,6 +3461,7 @@ fn find_button_action(node: &ComputedDecorationNode, point: LayoutPoint) -> Opti
 fn find_interaction_target(
     node: &ComputedDecorationNode,
     point: LayoutPoint,
+    matches_handler: fn(&DecorationInteractionHandlers) -> bool,
 ) -> Option<DecorationInteractionTarget> {
     if node.style.visible == Some(false) || !node.style.pointer_events_enabled() {
         return None;
@@ -3454,12 +3477,12 @@ fn find_interaction_target(
         .into_iter()
         .filter(|child| !matches!(child.kind, DecorationNodeKind::Popup(_)))
     {
-        if let Some(target) = find_interaction_target(child, point) {
+        if let Some(target) = find_interaction_target(child, point, matches_handler) {
             return Some(target);
         }
     }
 
-    if node.resolved_rect.contains_point(point) && node.interaction.has_any() {
+    if node.resolved_rect.contains_point(point) && matches_handler(&node.interaction) {
         let node_id = node.stable_id.clone()?;
         return Some(DecorationInteractionTarget {
             node_id,
@@ -3490,7 +3513,7 @@ fn has_interaction_target_beside_client(node: &ComputedDecorationNode, point: La
         return true;
     }
     node.resolved_rect.contains_point(point)
-        && node.interaction.has_any()
+        && node.interaction.has_tracked_handler()
         && node.stable_id.is_some()
         && node.resolved_window_slot_rect().is_none()
 }

@@ -4973,6 +4973,20 @@ impl ShojiWM {
         targets.into_iter().next().map(|target| (window, target))
     }
 
+    pub(crate) fn decoration_right_click_handler(
+        &self,
+        window: &Window,
+        point: Point<f64, Logical>,
+    ) -> Option<String> {
+        let decoration = self.window_decorations.get(window)?;
+        let local = inverse_transform_point(
+            point,
+            decoration.layout.root.rect,
+            decoration.visual_transform,
+        );
+        decoration.layout.right_click_handler_at(local.x, local.y)
+    }
+
     /// Like `decoration_interaction_target_under`, with the whole hover chain
     /// when the pointer is inside an interactive `<Popup>` (innermost first).
     pub fn decoration_interaction_targets_under(

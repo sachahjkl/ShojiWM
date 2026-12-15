@@ -45,6 +45,8 @@ use crate::{
     state::{ShojiWM, TrackedDecorationInteractionTarget},
 };
 
+const BTN_RIGHT: u32 = 0x111;
+
 /// A `repeat` key binding whose key is held down.
 pub struct KeyBindingRepeat {
     keycode: Keycode,
@@ -1751,8 +1753,8 @@ impl ShojiWM {
                 let button_state = event.state();
 
                 let button_key = (event.device().id(), button);
-                // The client never saw the intercepted press; do not send its release,
-                // even if Super was released or the session was locked in between.
+                // The client never saw the intercepted press. Keep its release
+                // intercepted even if the pointer target or input state changes.
                 if button_state == ButtonState::Released
                     && self.consumed_pointer_buttons.remove(&button_key)
                 {
@@ -1775,7 +1777,7 @@ impl ShojiWM {
                         "pointer button event received"
                     );
                 }
-                if button == 273 {
+                if button == BTN_RIGHT {
                     self.note_right_click_button(
                         matches!(button_state, ButtonState::Pressed),
                         pointer.current_location(),
@@ -1863,7 +1865,7 @@ impl ShojiWM {
                 }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
-                    if unfocused_popup_focus_debug_enabled() && button == 273 {
+                    if unfocused_popup_focus_debug_enabled() && button == BTN_RIGHT {
                         let pos = pointer.current_location();
                         let keyboard_focus = self
                             .seat
@@ -2050,7 +2052,7 @@ impl ShojiWM {
                         return;
                     }
 
-                    if button == 273
+                    if button == BTN_RIGHT
                         && layer_under_pointer.is_none()
                         && self.runtime_window_resize_modifier.is_some_and(|modifier| {
                             modifier.matches(&self.current_keyboard_modifiers)
@@ -2143,6 +2145,21 @@ impl ShojiWM {
                             &window,
                         )
                     {
+                        if button == BTN_RIGHT
+                            && let Some(handler) = self
+                                .decoration_right_click_handler(&window, pointer.current_location())
+                            && self.invoke_decoration_runtime_handler(
+                                &window,
+                                &self.snapshot_window(&window).id,
+                                &handler,
+                            )
+                        {
+                            self.consumed_pointer_buttons.insert(button_key);
+                            let _ = self.display_handle.flush_clients();
+                            self.schedule_redraw();
+                            return;
+                        }
+
                         let focus_surface = self
                             .pointer_contents
                             .surface

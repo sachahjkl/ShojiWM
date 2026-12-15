@@ -588,7 +588,7 @@ fn collect_chain(
 }
 
 fn push_target(node: &ComputedDecorationNode, chain: &mut Vec<DecorationInteractionTarget>) {
-    if node.interaction.has_any()
+    if (node.interaction.has_tracked_handler() || node.interaction.right_click.is_some())
         && let Some(node_id) = node.stable_id.clone()
     {
         chain.push(DecorationInteractionTarget {

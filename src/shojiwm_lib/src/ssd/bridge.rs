@@ -54,6 +54,7 @@ pub struct WireProps {
     pub on_hover_change: Option<WireStateChangeHandler>,
     pub on_active_change: Option<WireStateChangeHandler>,
     pub on_middle_click: Option<WireRuntimeHandler>,
+    pub on_right_click: Option<WireRuntimeHandler>,
     pub interaction: Option<WireWindowBorderInteraction>,
     // <Popup>
     pub open: Option<bool>,
@@ -601,10 +602,12 @@ impl TryFrom<WireDecorationNode> for DecorationNode {
                 middle_click: value
                     .props
                     .on_middle_click
-                    .map(|handler| match handler.kind.as_str() {
-                        "runtime-handler" => Ok(handler.id),
-                        _ => Err(DecorationBridgeError::UnsupportedNodeKind(handler.kind)),
-                    })
+                    .map(WireRuntimeHandler::into_id)
+                    .transpose()?,
+                right_click: value
+                    .props
+                    .on_right_click
+                    .map(WireRuntimeHandler::into_id)
                     .transpose()?,
                 popup: popup_handlers,
             },
@@ -1569,12 +1572,7 @@ fn decode_popup_handlers(
 ) -> Result<Option<Box<PopupHandlers>>, DecorationBridgeError> {
     let handlers = PopupHandlers {
         interest_change: interest.map(TryInto::try_into).transpose()?,
-        anchor_press: anchor_press
-            .map(|handler| match handler.kind.as_str() {
-                "runtime-handler" => Ok(handler.id),
-                _ => Err(DecorationBridgeError::UnsupportedNodeKind(handler.kind)),
-            })
-            .transpose()?,
+        anchor_press: anchor_press.map(WireRuntimeHandler::into_id).transpose()?,
         dismiss: dismiss
             .map(|handlers| match handlers.kind.as_str() {
                 "runtime-popup-dismiss" => Ok(PopupDismissHandlers {
@@ -1860,6 +1858,44 @@ mod tests {
                 .map(|handler| handler.handler_for(false)),
             Some("active-false")
         );
+    }
+
+    #[test]
+    fn right_click_handler_does_not_replace_other_interaction_targets() {
+        let json = r##"
+        {
+          "kind": "Box",
+          "nodeId": "title",
+          "props": {
+            "onMiddleClick": { "kind": "runtime-handler", "id": "middle" }
+          },
+          "children": [
+            {
+              "kind": "Box",
+              "nodeId": "menu",
+              "props": {
+                "style": { "width": 50, "height": 20 },
+                "onRightClick": { "kind": "runtime-handler", "id": "menu-right" }
+              }
+            },
+            { "kind": "Window" }
+          ]
+        }
+        "##;
+        let root = decode_tree_json(json).expect("json should decode");
+        let layout = crate::ssd::DecorationTree::new(root)
+            .layout(crate::ssd::LogicalRect::new(0, 0, 100, 40))
+            .expect("layout should succeed");
+
+        assert_eq!(
+            layout.right_click_handler_at(5.0, 5.0).as_deref(),
+            Some("menu-right")
+        );
+        assert_eq!(layout.right_click_handler_at(75.0, 5.0), None);
+        let target = layout
+            .interaction_target_at(crate::ssd::LogicalPoint::new(5, 5))
+            .expect("the middle-click target should still exist");
+        assert_eq!(target.handlers.middle_click.as_deref(), Some("middle"));
     }
 
     #[test]
@@ -2255,6 +2291,15 @@ pub enum WireOnClick {
 pub struct WireRuntimeHandler {
     pub kind: String,
     pub id: String,
+}
+
+impl WireRuntimeHandler {
+    fn into_id(self) -> Result<String, DecorationBridgeError> {
+        match self.kind.as_str() {
+            "runtime-handler" => Ok(self.id),
+            _ => Err(DecorationBridgeError::UnsupportedNodeKind(self.kind)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
