@@ -23,6 +23,7 @@ branch leaves this list and `integration` is rebuilt on the new `main`.
 | `feat/no-xwayland` | not proposed yet | `--no-xwayland` or `SHOJI_XWAYLAND=off` starts no X11 server: a log-on screen needs none. |
 | `fix/effect-input-texture-reuse` | [#253](https://github.com/bea4dev/ShojiWM/pull/253) | An effect input aligned to the padded canvas (a layer's mask) reuses a texture of the pipeline's pool: a new texture per frame made the next cleanup delete one the GPU still used, which the NVIDIA driver waits for with the CPU spinning. |
 | `fix/initial-preferred-scale` | [#254](https://github.com/bea4dev/ShojiWM/pull/254) | A window gets the fractional scale of the screen it opens on with its first configure, not the focused window's screen: a window opening on another screen no longer draws its first frames at the wrong scale. |
+| `fix/font-loading` | not proposed yet | No font is opened before the compositor draws text, then only those Fontconfig sorts for the label, on the asset worker: the first title no longer scans every system font on the compositor thread. |
 
 Merged upstream: #184, #186, #187, #189, #192, #194, #229, #232; `WaylandWindow.foreignToplevelId` replaces
 the fork's `toplevelIdentifier`. Fixed upstream in its own way: the keyboard focus change during a
