@@ -67,10 +67,11 @@ impl ShojiWMBackend {
     pub fn run(
         &self,
         runtime: crate::runtime_api::RuntimeBoot,
+        no_xwayland: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         match self {
-            ShojiWMBackend::WInit => run_winit(runtime),
-            ShojiWMBackend::TTY => run_tty_udev(runtime),
+            ShojiWMBackend::WInit => run_winit(runtime, no_xwayland),
+            ShojiWMBackend::TTY => run_tty_udev(runtime, no_xwayland),
         }
     }
 }
@@ -94,7 +95,10 @@ fn tty_maintenance_debug_enabled() -> bool {
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
-fn run_winit(runtime: crate::runtime_api::RuntimeBoot) -> Result<(), Box<dyn std::error::Error>> {
+fn run_winit(
+    runtime: crate::runtime_api::RuntimeBoot,
+    no_xwayland: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     crate::activation_environment::disable_by_default();
     let mut event_loop: EventLoop<ShojiWM> = EventLoop::try_new()?;
     let display: Display<ShojiWM> = Display::new()?;
@@ -108,7 +112,9 @@ fn run_winit(runtime: crate::runtime_api::RuntimeBoot) -> Result<(), Box<dyn std
     let _control_socket = crate::control_socket::start(&event_loop.handle(), &state.socket_name);
     publish_activation_environment("winit-wayland-display");
 
-    state.start_xwayland(&event_loop);
+    if !no_xwayland {
+        state.start_xwayland(&event_loop);
+    }
     state.enable_initial_decoration_runtime();
     state.warp_cursor_to_initial_output_center();
     state.warmup_decoration_runtime();
@@ -119,6 +125,7 @@ fn run_winit(runtime: crate::runtime_api::RuntimeBoot) -> Result<(), Box<dyn std
 
 pub fn run_tty_udev(
     runtime: crate::runtime_api::RuntimeBoot,
+    no_xwayland: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<ShojiWM> = EventLoop::try_new()?;
     let display: Display<ShojiWM> = Display::new()?;
@@ -126,7 +133,9 @@ pub fn run_tty_udev(
     crate::process_env::set_var("WAYLAND_DISPLAY", &state.socket_name);
     let _control_socket = crate::control_socket::start(&event_loop.handle(), &state.socket_name);
     publish_activation_environment("tty-wayland-display");
-    state.start_xwayland(&event_loop);
+    if !no_xwayland {
+        state.start_xwayland(&event_loop);
+    }
 
     let (mut session, session_notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();

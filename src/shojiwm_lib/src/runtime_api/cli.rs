@@ -28,6 +28,7 @@ pub struct CommonArgs {
     pub tty_outputs: Vec<String>,
     /// `--winit-size <WxH>`: the nested window's size, in pixels, fixed.
     pub winit_size: Option<(u32, u32)>,
+    pub no_xwayland: bool,
     pub xwayland_satellite_path: Option<String>,
     pub xwayland_satellite_glamor: Option<String>,
     pub dev: bool,
@@ -86,6 +87,7 @@ impl CommonArgs {
             winit_size: parse_option_value(args, "--winit-size", &consumed_values)
                 .or_else(|| env("SHOJI_WINIT_SIZE"))
                 .and_then(|value| parse_size(&value)),
+            no_xwayland: flag("--no-xwayland") || env_flag_off("SHOJI_XWAYLAND"),
             xwayland_satellite_path: parse_option_value(
                 args,
                 "--xwayland-satellite-path",
@@ -151,6 +153,7 @@ const COMMON_HELP: &[(&str, &str)] = &[
         "--no-log-rotate",
         "Overwrite latest.log instead of rotating it [SHOJI_LOG_ROTATE=off]",
     ),
+    ("--no-xwayland", "Start no X11 server [SHOJI_XWAYLAND=off]"),
     (
         "--xwayland-satellite-path <PATH>",
         "External xwayland-satellite binary [SHOJI_XWAYLAND_SATELLITE_PATH]",
@@ -374,6 +377,14 @@ mod tests {
         assert!(!parsed.help);
         assert!(!parsed.version);
         assert_eq!(parsed.control_command, None);
+    }
+
+    #[test]
+    fn no_xwayland_is_a_flag_only_outside_option_values() {
+        let parsed = CommonArgs::parse(&args(&["--config", "--no-xwayland"]), &[]);
+        assert_eq!(parsed.config_path, Some(PathBuf::from("--no-xwayland")));
+        assert_eq!(parsed.no_xwayland, CommonArgs::parse(&[], &[]).no_xwayland);
+        assert!(CommonArgs::parse(&args(&["--no-xwayland"]), &[]).no_xwayland);
     }
 
     #[test]
