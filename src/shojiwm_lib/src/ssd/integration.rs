@@ -1713,21 +1713,19 @@ impl ShojiWM {
         Ok(true)
     }
 
+    pub(crate) fn pointer_output(&self) -> Option<smithay::output::Output> {
+        self.seat
+            .get_pointer()
+            .and_then(|pointer| self.output_at_point(pointer.current_location()))
+    }
+
     pub fn suggested_window_location(
         &self,
         snapshot: &WaylandWindowSnapshot,
     ) -> Result<(i32, i32), DecorationEvaluationError> {
-        let pointer_location = self
-            .seat
-            .get_pointer()
-            .map(|pointer| pointer.current_location().to_i32_floor());
-        let preferred_output_geometry = pointer_location
-            .and_then(|pointer_location| {
-                self.space
-                    .outputs()
-                    .filter_map(|output| self.space.output_geometry(output))
-                    .find(|geometry| geometry.contains(pointer_location))
-            })
+        let preferred_output_geometry = self
+            .pointer_output()
+            .and_then(|output| self.space.output_geometry(&output))
             .or_else(|| {
                 self.space
                     .outputs()

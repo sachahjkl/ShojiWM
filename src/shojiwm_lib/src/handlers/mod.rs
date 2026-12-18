@@ -787,8 +787,30 @@ impl FractionalScaleHandler for ShojiWM {
             .or_else(|| self.popups.find_popup(&root))
             .and_then(|popup| find_popup_root_surface(&popup).ok());
 
-        let focused_output = self
-            .seat
+        let output = fractional_scale::preferred_output(
+            &surface,
+            &root,
+            popup_root.as_ref(),
+            |root| self.output_of_root_surface(root),
+            || {
+                self.pointer_output()
+                    .or_else(|| self.keyboard_focus_output())
+                    .or_else(|| self.space.outputs().next().cloned())
+            },
+        );
+        if let Some(output) = output {
+            smithay::wayland::compositor::with_states(&surface, |states| {
+                with_fractional_scale(states, |fractional_scale| {
+                    fractional_scale.set_preferred_scale(output.current_scale().fractional_scale());
+                });
+            });
+        }
+    }
+}
+
+impl ShojiWM {
+    fn keyboard_focus_output(&self) -> Option<Output> {
+        self.seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus())
             .or_else(|| self.window_keyboard_focus.clone())
@@ -803,26 +825,9 @@ impl FractionalScaleHandler for ShojiWM {
                     focused_root = parent;
                 }
                 self.output_of_root_surface(&focused_root)
-            });
-
-        let output = fractional_scale::preferred_output(
-            &surface,
-            &root,
-            popup_root.as_ref(),
-            |root| self.output_of_root_surface(root),
-            || focused_output.or_else(|| self.space.outputs().next().cloned()),
-        );
-        if let Some(output) = output {
-            smithay::wayland::compositor::with_states(&surface, |states| {
-                with_fractional_scale(states, |fractional_scale| {
-                    fractional_scale.set_preferred_scale(output.current_scale().fractional_scale());
-                });
-            });
-        }
+            })
     }
-}
 
-impl ShojiWM {
     /// The output a window or layer surface with this root surface is on.
     fn output_of_root_surface(&self, root: &WlSurface) -> Option<Output> {
         self.space

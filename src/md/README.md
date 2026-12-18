@@ -37,6 +37,10 @@ Each fix has a separate branch so upstream can review and merge it independently
 
 ## Startup
 
+- **Use the same output for placement and the first buffer.** A client can request a fractional scale before
+  it creates a toplevel. Without a known surface or parent output, use the pointer output that guides placement.
+  Keyboard focus can still belong to a different screen. Use it only when no output contains the pointer.
+
 - **A Wayland-only session needs no X11 server.** Disable both the satellite and
   built-in XWayland before either can reserve an X11 socket. Disabling only the
   satellite selects the built-in server.
