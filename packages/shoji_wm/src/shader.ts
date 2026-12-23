@@ -29,6 +29,7 @@ import type {
   ShaderUniformArrayValues,
   ShaderUniformMap,
   EffectAlphaMode,
+  EffectOptimizeOptions,
   EffectInvalidationPolicyHandle,
   EffectOutsets,
   LayerEffectHandle,
@@ -72,6 +73,15 @@ export interface CompileEffectOptions {
    * See {@link EffectAlphaMode}.
    */
   alpha?: EffectAlphaMode;
+  /**
+   * Shortcuts ShojiWM may take in this pipeline. They default to `"auto"`; writing that out
+   * tells readers of the config about them. Effects inside `unit()` and `renderTo()` have their
+   * own. See {@link EffectOptimizeOptions}.
+   * このパイプラインで ShojiWM が行ってよい処理の省略です。省略時は `"auto"` ですが、明示して
+   * おくと設定を読む人にも伝わります。`unit()` や `renderTo()` の中のエフェクトには、それぞれの
+   * 指定が使われます。
+   */
+  optimize?: EffectOptimizeOptions;
 }
 
 export interface CompileWindowEffectOptions extends CompileEffectOptions {
@@ -450,6 +460,11 @@ export function noise(
  * 実行します。`passes` を増やすとブラー範囲が広がり、`radius` を増やすと各パスの
  * サンプリング間隔が広がります。出発点として `{ passes: 3, radius: 4 }` が適切です。
  *
+ * `scale: 0.5` processes the blur at half resolution: nearly the same look for
+ * much less GPU time, which matters for large or often moving surfaces.
+ * `scale: 0.5` はブラーを半分の解像度で処理します。見た目をほぼ保ったまま GPU 時間を
+ * 大きく減らせるため、大きな面やよく動く面に有効です。
+ *
  * @example
  * ```ts
  * pipeline: [dualKawaseBlur({ passes: 4, radius: 3 })]
@@ -462,6 +477,7 @@ export function dualKawaseBlur(
     kind: "dual-kawase-blur",
     radius: options.radius,
     passes: options.passes,
+    scale: options.scale,
   };
 }
 
@@ -698,6 +714,7 @@ export function compileEffect(
     },
     pipeline: options.pipeline,
     alpha: options.alpha ?? "opaque",
+    optimize: options.optimize,
   };
 }
 

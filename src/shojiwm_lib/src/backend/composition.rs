@@ -15,6 +15,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -26,13 +27,22 @@ use smithay::{
             element::{
                 Element, Id, Kind, RenderElement, RenderElementPresentationState,
                 RenderElementState, RenderElementStates, solid::SolidColorRenderElement,
-                texture::TextureRenderElement,
             },
             gles::{GlesError, GlesRenderer, GlesTexture},
             utils::{CommitCounter, DamageBag},
         },
     },
     utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
+};
+
+use super::{
+    exact_texture::{ExactTextureElement, TexturePlacement},
+    paint::{PaintElementState, StablePaintElement},
+};
+use crate::ssd::{
+    Color,
+    paint::{PaintItem, PaintProgram, ShadowPx},
+    round_half_up,
 };
 
 /// Column-major 4x4 matrix, as WebGL and glMatrix lay them out.
@@ -46,7 +56,7 @@ pub const IDENTITY: Mat4 = [
 ];
 
 /// The most textures one plan may declare; plans are small, this only bounds abuse.
-const MAX_TEXTURES: usize = 64;
+const MAX_TEXTURES: usize = 256;
 const MAX_NODES: usize = 4096;
 /// Texture edge limit in physical pixels.
 const MAX_TEXTURE_EDGE: i32 = 16384;
@@ -140,9 +150,136 @@ pub enum CompositionNode {
         #[serde(default)]
         rect: Option<RectF>,
         color: [f32; 4],
+        /// Corners, a border and shadows; a plain fill without.
+        #[serde(default)]
+        style: Option<SolidStyle>,
     },
     /// A 3D scene, rendered offscreen with a depth buffer and drawn as one texture.
     Scene3d(Scene3dSpec),
+}
+
+/// How a solid fill is drawn besides its color, in logical pixels (CSS
+/// semantics: the border lies inside the rect, shadows only outside).
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SolidStyle {
+    pub border_radius: f64,
+    pub border: Option<SolidBorder>,
+    /// Topmost first.
+    pub box_shadow: Vec<SolidShadow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+pub struct SolidBorder {
+    pub px: f64,
+    /// Premultiplied RGBA.
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct SolidShadow {
+    pub x: f64,
+    pub y: f64,
+    pub blur: f64,
+    pub spread: f64,
+    /// Premultiplied RGBA.
+    pub color: [f32; 4],
+}
+
+impl SolidStyle {
+    fn validate(&self) -> Result<(), String> {
+        let lengths = [self.border_radius]
+            .into_iter()
+            .chain(self.border.map(|border| border.px))
+            .chain(self.box_shadow.iter().map(|shadow| shadow.blur));
+        for length in lengths {
+            if !(0.0..=MAX_SOLID_LENGTH).contains(&length) {
+                return Err(format!(
+                    "a solid's border, radius and blur must be between 0 and {MAX_SOLID_LENGTH}"
+                ));
+            }
+        }
+        let offsets = self
+            .box_shadow
+            .iter()
+            .flat_map(|shadow| [shadow.x, shadow.y, shadow.spread]);
+        for offset in offsets {
+            if !(-MAX_SOLID_LENGTH..=MAX_SOLID_LENGTH).contains(&offset) {
+                return Err(format!(
+                    "a solid's shadow offset and spread must be within {MAX_SOLID_LENGTH}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What draws a fill of `size` with this style, topmost first.
+    fn paint_items(
+        &self,
+        color: [f32; 4],
+        size: Size<i32, Physical>,
+        scale: f64,
+    ) -> Vec<PaintItem> {
+        let px = |value: f64| round_half_up(value * scale);
+        let border = self.border.map_or((0, Color::TRANSPARENT), |border| {
+            // A border that is there stays visible.
+            let width = if border.px > 0.0 {
+                px(border.px).max(1)
+            } else {
+                0
+            };
+            (width, straight_color(border.color))
+        });
+        let shape = PaintItem::standalone_box(
+            (size.w, size.h),
+            scale,
+            straight_color(color),
+            border,
+            px(self.border_radius),
+        );
+        let shadows: Vec<_> = self
+            .box_shadow
+            .iter()
+            .map(|shadow| {
+                shape.standalone_shadow(ShadowPx {
+                    offset: [px(shadow.x), px(shadow.y)],
+                    sigma: (shadow.blur * scale * 0.5) as f32,
+                    spread: px(shadow.spread),
+                    color: straight_color(shadow.color),
+                    inset: false,
+                })
+            })
+            .collect();
+        std::iter::once(shape)
+            .chain(shadows)
+            .filter(|item| {
+                let visible = match &item.program {
+                    PaintProgram::Box { fill, border } => *fill || *border,
+                    PaintProgram::Shadow(shadow) => shadow.color.a > 0,
+                    PaintProgram::Custom(_) => true,
+                };
+                visible && !item.geometry.draw.is_empty()
+            })
+            .collect()
+    }
+}
+
+/// Longest border, radius, blur or offset of a solid (logical px).
+const MAX_SOLID_LENGTH: f64 = 4096.0;
+
+/// 8-bit straight alpha, as decorations are painted, from premultiplied RGBA.
+fn straight_color([r, g, b, a]: [f32; 4]) -> Color {
+    if a <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let channel = |value: f32| ((value / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color::rgba(
+        channel(r),
+        channel(g),
+        channel(b),
+        (a.min(1.0) * 255.0).round() as u8,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -158,7 +295,59 @@ pub struct Scene3dSpec {
     /// Multisampled edges (4x MSAA where the GPU supports it).
     #[serde(default = "yes")]
     pub antialias: bool,
+    #[serde(default)]
+    pub optimize: Scene3dOptimize,
     pub objects: Vec<Object3d>,
+}
+
+/// Shortcuts the compositor may take when it draws a 3D scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scene3dOptimize {
+    /// Whether opaque texels are drawn front to back, so ones hidden behind
+    /// others are skipped before their texture is read.
+    #[serde(default)]
+    pub front_to_back: FrontToBack,
+}
+
+/// See [`Scene3dOptimize::front_to_back`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize)]
+#[serde(try_from = "WireFrontToBack")]
+pub enum FrontToBack {
+    /// As far as the scene's planes allow it with the same result.
+    #[default]
+    Auto,
+    /// For any scene.
+    Always,
+    Never,
+}
+
+impl From<bool> for FrontToBack {
+    fn from(allowed: bool) -> Self {
+        if allowed { Self::Always } else { Self::Never }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum WireFrontToBack {
+    Allowed(bool),
+    /// "auto"
+    Mode(String),
+}
+
+impl TryFrom<WireFrontToBack> for FrontToBack {
+    type Error = String;
+
+    fn try_from(value: WireFrontToBack) -> Result<Self, String> {
+        match value {
+            WireFrontToBack::Allowed(allowed) => Ok(allowed.into()),
+            WireFrontToBack::Mode(mode) if mode == "auto" => Ok(Self::Auto),
+            WireFrontToBack::Mode(mode) => Err(format!(
+                "frontToBack must be true, false or \"auto\", not {mode:?}"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -307,10 +496,20 @@ impl OutputComposition {
                     validate_rect(rect.as_ref())?;
                     validate_unit(*opacity, "opacity")?;
                 }
-                CompositionNode::Solid { rect, color } => {
+                CompositionNode::Solid { rect, color, style } => {
                     validate_rect(rect.as_ref())?;
-                    for channel in color {
+                    let style_colors = style.iter().flat_map(|style| {
+                        style
+                            .border
+                            .iter()
+                            .map(|border| &border.color)
+                            .chain(style.box_shadow.iter().map(|shadow| &shadow.color))
+                    });
+                    for channel in std::iter::once(color).chain(style_colors).flatten() {
                         validate_unit(*channel, "color")?;
+                    }
+                    if let Some(style) = style {
+                        style.validate()?;
                     }
                 }
                 CompositionNode::Scene3d(scene) => {
@@ -478,17 +677,22 @@ pub enum BelowNode<'a> {
 pub struct Composited {
     /// `None` for a solid fill.
     texture: Option<GlesTexture>,
+    /// A styled solid: what drew it.
+    paint: Option<StablePaintElement>,
     color: [f32; 4],
     /// In physical pixels of the composition it was drawn in.
     geometry: Rectangle<i32, Physical>,
+    /// The part of `texture` under `geometry`.
+    src: Rectangle<f64, Buffer>,
     alpha: f32,
     /// Changes whenever what it shows, or where, does.
     pub signature: u64,
 }
 
 pub enum CompositedElement {
-    Texture(TextureRenderElement<GlesTexture>),
+    Texture(ExactTextureElement),
     Solid(SolidColorRenderElement),
+    Paint(StablePaintElement),
 }
 
 impl Composited {
@@ -498,8 +702,10 @@ impl Composited {
         &self,
         renderer: &GlesRenderer,
         origin: Point<i32, Physical>,
-        scale: Scale<f64>,
     ) -> CompositedElement {
+        if let Some(paint) = &self.paint {
+            return CompositedElement::Paint(paint.detached((-origin.x, -origin.y).into()));
+        }
         let geometry = Rectangle::new(self.geometry.loc - origin, self.geometry.size);
         match &self.texture {
             Some(texture) => CompositedElement::Texture(texture_element(
@@ -507,8 +713,10 @@ impl Composited {
                 &Id::new(),
                 texture,
                 &Arc::new(Mutex::new(DamageBag::new(1))),
-                geometry,
-                scale,
+                TexturePlacement {
+                    geometry,
+                    src: self.src,
+                },
                 self.alpha,
             )),
             None => CompositedElement::Solid(SolidColorRenderElement::new(
@@ -613,17 +821,30 @@ impl SceneContext {
     /// renderer clips): a texture view drawn larger than the output, e.g. a
     /// zoom.
     fn physical_rect_unclamped(&self, rect: Option<&RectF>) -> Rectangle<i32, Physical> {
+        let exact = self.physical_rect_exact(rect);
+        let left = exact.loc.x.round() as i32;
+        let top = exact.loc.y.round() as i32;
+        let right = (exact.loc.x + exact.size.w).round() as i32;
+        let bottom = (exact.loc.y + exact.size.h).round() as i32;
+        Rectangle::new(
+            (left, top).into(),
+            ((right - left).max(0), (bottom - top).max(0)).into(),
+        )
+    }
+
+    /// [`Self::physical_rect_unclamped`] before rounding.
+    fn physical_rect_exact(&self, rect: Option<&RectF>) -> Rectangle<f64, Physical> {
         let (size_w, size_h) = (self.output_geo.size.w as f64, self.output_geo.size.h as f64);
         let (x, y) = rect.map_or((0.0, 0.0), |rect| (rect.x, rect.y));
         let width = rect.and_then(|rect| rect.width).unwrap_or(size_w - x);
         let height = rect.and_then(|rect| rect.height).unwrap_or(size_h - y);
-        let left = (x * self.scale.x).round() as i32;
-        let top = (y * self.scale.y).round() as i32;
-        let right = ((x + width) * self.scale.x).round() as i32;
-        let bottom = ((y + height) * self.scale.y).round() as i32;
         Rectangle::new(
-            (left, top).into(),
-            ((right - left).max(0), (bottom - top).max(0)).into(),
+            (x * self.scale.x, y * self.scale.y).into(),
+            (
+                (width * self.scale.x).max(0.0),
+                (height * self.scale.y).max(0.0),
+            )
+                .into(),
         )
     }
 
@@ -690,8 +911,12 @@ pub trait CompositionScene {
     }
 
     /// Damage-only elements for changes the content elements do not carry
-    /// themselves (decoration updates), for a render texture.
-    fn offscreen_damage(&mut self, _ctx: &SceneContext) -> Vec<Self::Element> {
+    /// themselves (decoration updates), for a render texture showing `nodes`.
+    fn offscreen_damage(
+        &mut self,
+        _ctx: &SceneContext,
+        _nodes: &[CompositionNode],
+    ) -> Vec<Self::Element> {
         Vec::new()
     }
 
@@ -701,8 +926,9 @@ pub trait CompositionScene {
     fn enter_scope(&mut self, _scope: &str) {}
     fn leave_scope(&mut self, _scope: &str) {}
 
-    fn texture(&self, element: TextureRenderElement<GlesTexture>) -> Self::Element;
+    fn texture(&self, element: ExactTextureElement) -> Self::Element;
     fn solid(&self, element: SolidColorRenderElement) -> Self::Element;
+    fn paint(&self, element: StablePaintElement) -> Self::Element;
 }
 
 /// Result of building one plan.
@@ -812,12 +1038,46 @@ fn merge_presented_state(into: &mut RenderElementStates, id: Id, state: RenderEl
         .or_insert(state);
 }
 
+/// How long a texture the plan stopped using is kept while the plan still has
+/// others. A window switcher drops the cards that leave the screen and brings
+/// them back when flipping on; allocating a window-sized texture again takes
+/// a good part of a frame.
+const UNUSED_TEXTURE_LINGER: Duration = Duration::from_secs(5);
+/// How many outputs' worth of pixels those kept textures may hold together.
+const UNUSED_TEXTURE_OUTPUTS: usize = 8;
+
+/// The textures to keep of `textures`: `(key, unused since, pixels)`. Without
+/// textures `in_use` nothing is kept, so a closed effect holds no memory.
+fn lingering_textures<'a>(
+    in_use: bool,
+    now: Instant,
+    pixel_budget: usize,
+    unused: impl IntoIterator<Item = (&'a str, Instant, usize)>,
+) -> HashSet<String> {
+    let mut unused: Vec<_> = unused
+        .into_iter()
+        .filter(|(_, since, _)| in_use && now.duration_since(*since) < UNUSED_TEXTURE_LINGER)
+        .collect();
+    unused.sort_by_key(|(_, since, _)| std::cmp::Reverse(*since));
+    let mut pixels = 0;
+    unused
+        .into_iter()
+        .take_while(|(_, _, size)| {
+            pixels += size;
+            pixels <= pixel_budget
+        })
+        .map(|(key, _, _)| key.to_owned())
+        .collect()
+}
+
 /// GPU state that lives across frames for one output's plan.
 #[derive(Default)]
 pub struct CompositionTargets {
     pub(super) textures: HashMap<String, TextureTarget>,
     scenes: HashMap<String, super::scene3d::Scene3dTarget>,
     solids: HashMap<String, (Id, [f32; 4], Rectangle<i32, Physical>, CommitCounter)>,
+    /// The parts of styled solids.
+    paints: HashMap<String, PaintElementState>,
     // Composition sources determine callback eligibility even outside native window geometry.
     // Direct native snapshots do not opt a window into composition output selection.
     presented_sources: RenderElementStates,
@@ -854,7 +1114,10 @@ impl CompositionTargets {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.textures.is_empty() && self.scenes.is_empty() && self.solids.is_empty()
+        self.textures.is_empty()
+            && self.scenes.is_empty()
+            && self.solids.is_empty()
+            && self.paints.is_empty()
     }
 }
 
@@ -895,14 +1158,34 @@ impl<'p> Builder<'p> {
     ) -> Result<BuiltScene<S::Element>, Box<dyn std::error::Error>> {
         let plan = self.plan;
         let mut built = self.build_nodes(scene, targets, ctx, &plan.nodes, "root")?;
+        let now = Instant::now();
+        for (key, target) in &mut targets.textures {
+            if !self.seen_textures.contains(key) {
+                target.unused_since.get_or_insert(now);
+            }
+        }
+        let output_size = ctx.output_geo.size.to_f64().to_physical(ctx.scale);
+        let kept = lingering_textures(
+            !self.seen_textures.is_empty(),
+            now,
+            (output_size.w * output_size.h) as usize * UNUSED_TEXTURE_OUTPUTS,
+            targets.textures.iter().filter_map(|(key, target)| {
+                let size = target.texture.size();
+                let pixels = size.w as usize * size.h as usize;
+                Some((key.as_str(), target.unused_since?, pixels))
+            }),
+        );
         targets
             .textures
-            .retain(|key, _| self.seen_textures.contains(key));
+            .retain(|key, target| target.unused_since.is_none() || kept.contains(key));
         targets
             .scenes
             .retain(|key, _| self.seen_scenes.contains(key));
         targets
             .solids
+            .retain(|key, _| self.seen_solids.contains(key));
+        targets
+            .paints
             .retain(|key, _| self.seen_solids.contains(key));
         built.presentation = self.presentation;
         Ok(built)
@@ -934,8 +1217,8 @@ impl<'p> Builder<'p> {
         let first = fullscreen_stack.unwrap_or(0);
         // Back to front first: what the plan draws itself, so the layers and
         // windows above it can sample it as their backdrop.
-        let mut made: Vec<Option<(S::Element, Composited)>> =
-            (0..nodes.len()).map(|_| None).collect();
+        let mut made: Vec<Vec<(S::Element, Composited)>> =
+            (0..nodes.len()).map(|_| Vec::new()).collect();
         for (index, node) in nodes.iter().enumerate().skip(first) {
             made[index] = self.composite(scene, targets, ctx, node, &format!("{path}/{index}"))?;
         }
@@ -1015,9 +1298,7 @@ impl<'p> Builder<'p> {
                 CompositionNode::TextureView { .. }
                 | CompositionNode::Solid { .. }
                 | CompositionNode::Scene3d(_) => {
-                    if let Some((element, _)) = made[index].take() {
-                        elements.push(element);
-                    }
+                    elements.extend(made[index].drain(..).map(|(element, _)| element));
                 }
             }
             if fullscreen && below_layers.is_none() && elements.len() > before {
@@ -1033,8 +1314,8 @@ impl<'p> Builder<'p> {
     }
 
     /// Draw a node the plan composes itself (texture view, solid, 3D scene)
-    /// and keep how to draw it again for backdrop captures. `None` for other
-    /// nodes and for ones with nothing to show.
+    /// and keep how to draw it again for backdrop captures, front to back.
+    /// Nothing for other nodes and for ones with nothing to show.
     fn composite<S: CompositionScene>(
         &mut self,
         scene: &mut S,
@@ -1042,7 +1323,7 @@ impl<'p> Builder<'p> {
         ctx: &SceneContext,
         node: &CompositionNode,
         key: &str,
-    ) -> Result<Option<(S::Element, Composited)>, Box<dyn std::error::Error>> {
+    ) -> Result<Vec<(S::Element, Composited)>, Box<dyn std::error::Error>> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         match node {
@@ -1052,38 +1333,93 @@ impl<'p> Builder<'p> {
                 opacity,
             } => {
                 if *opacity <= 0.0 || ctx.physical_rect(rect.as_ref()).is_empty() {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 self.render_texture(scene, targets, ctx, *texture)?;
                 let plan = self.plan;
                 let spec = &plan.textures[*texture];
+                let Some(target) = targets.textures.get(&spec.key) else {
+                    return Ok(Vec::new());
+                };
                 // The whole texture is stretched over the rect, which may
                 // reach past the output.
-                let geometry = ctx.physical_rect_unclamped(rect.as_ref());
-                let Some(target) = targets.textures.get(&spec.key) else {
-                    return Ok(None);
+                let Some(placement) = TexturePlacement::new(
+                    ctx.physical_rect_exact(rect.as_ref()),
+                    target.texture.size(),
+                ) else {
+                    return Ok(Vec::new());
                 };
-                if geometry.is_empty() {
-                    return Ok(None);
-                }
-                let element = target.element(scene.renderer(), geometry, ctx.scale, *opacity);
+                let TexturePlacement { geometry, src } = placement;
+                let element = target.element(scene.renderer(), placement, *opacity);
                 (
                     &spec.key,
                     target.generation,
                     rect_key(geometry),
+                    [src.loc.x, src.loc.y, src.size.w, src.size.h].map(f64::to_bits),
                     opacity.to_bits(),
                 )
                     .hash(&mut hasher);
                 let composited = Composited {
                     texture: Some(target.texture.clone()),
+                    paint: None,
                     color: [0.0; 4],
                     geometry,
+                    src,
                     alpha: *opacity,
                     signature: hasher.finish(),
                 };
-                Ok(Some((scene.texture(element), composited)))
+                Ok(vec![(scene.texture(element), composited)])
             }
-            CompositionNode::Solid { rect, color } => {
+            CompositionNode::Solid {
+                rect,
+                color,
+                style: Some(style),
+            } => {
+                // Not clipped: the corners and shadows of a rect reaching past
+                // the output stay where they are.
+                let geometry = ctx.physical_rect_unclamped(rect.as_ref());
+                if geometry.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut parts = Vec::new();
+                for (index, item) in style
+                    .paint_items(*color, geometry.size, ctx.scale.x)
+                    .iter()
+                    .enumerate()
+                {
+                    let key = format!("{key}/{index}");
+                    let draw = item.geometry.draw;
+                    let element = targets.paints.entry(key.clone()).or_default().element(
+                        scene.renderer(),
+                        item,
+                        Rectangle::new(
+                            geometry.loc + Point::from((draw.x, draw.y)),
+                            (draw.w, draw.h).into(),
+                        ),
+                        1.0,
+                    )?;
+                    self.seen_solids.insert(key.clone());
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    // The commit counter moves whenever the part changes.
+                    (&key, format!("{:?}", element.current_commit())).hash(&mut hasher);
+                    let composited = Composited {
+                        texture: None,
+                        color: [0.0; 4],
+                        geometry: element.geometry(ctx.scale),
+                        src: Rectangle::default(),
+                        alpha: 1.0,
+                        signature: hasher.finish(),
+                        paint: Some(element.clone()),
+                    };
+                    parts.push((scene.paint(element), composited));
+                }
+                Ok(parts)
+            }
+            CompositionNode::Solid {
+                rect,
+                color,
+                style: None,
+            } => {
                 let key = key.to_owned();
                 let geometry = ctx.physical_rect(rect.as_ref());
                 let entry = targets
@@ -1097,7 +1433,7 @@ impl<'p> Builder<'p> {
                 }
                 self.seen_solids.insert(key);
                 if geometry.is_empty() {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let element = SolidColorRenderElement::new(
                     entry.0.clone(),
@@ -1109,12 +1445,14 @@ impl<'p> Builder<'p> {
                 (color.map(f32::to_bits), rect_key(geometry)).hash(&mut hasher);
                 let composited = Composited {
                     texture: None,
+                    paint: None,
                     color: *color,
                     geometry,
+                    src: Rectangle::default(),
                     alpha: 1.0,
                     signature: hasher.finish(),
                 };
-                Ok(Some((scene.solid(element), composited)))
+                Ok(vec![(scene.solid(element), composited)])
             }
             CompositionNode::Scene3d(spec) => {
                 let mut inputs = Vec::new();
@@ -1138,7 +1476,7 @@ impl<'p> Builder<'p> {
                 let geometry = ctx.physical_rect(spec.rect.as_ref());
                 self.seen_scenes.insert(key.clone());
                 if geometry.is_empty() {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let target = match targets.scenes.remove(&key) {
                     Some(target) if target.matches(scene.renderer()) => target,
@@ -1150,10 +1488,10 @@ impl<'p> Builder<'p> {
                     target.render(scene.renderer(), spec, &inputs, geometry.size)?;
                 }
                 let (Some(element), Some(texture)) = (
-                    target.element(scene.renderer(), geometry, ctx.scale),
+                    target.element(scene.renderer(), geometry),
                     target.texture().cloned(),
                 ) else {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 };
                 let mut states = RenderElementStates::default();
                 for object in &spec.objects {
@@ -1181,17 +1519,19 @@ impl<'p> Builder<'p> {
                 );
                 (&key, target.signature(), rect_key(geometry)).hash(&mut hasher);
                 let composited = Composited {
+                    src: Rectangle::from_size(texture.size().to_f64()),
                     texture: Some(texture),
+                    paint: None,
                     color: [0.0; 4],
                     geometry,
                     alpha: 1.0,
                     signature: hasher.finish(),
                 };
-                Ok(Some((scene.texture(element), composited)))
+                Ok(vec![(scene.texture(element), composited)])
             }
             CompositionNode::Layers { .. }
             | CompositionNode::LayerPopups
-            | CompositionNode::Windows { .. } => Ok(None),
+            | CompositionNode::Windows { .. } => Ok(Vec::new()),
         }
     }
 
@@ -1248,7 +1588,7 @@ impl<'p> Builder<'p> {
                 return Err(error);
             }
         };
-        elements.splice(0..0, scene.offscreen_damage(&child));
+        elements.splice(0..0, scene.offscreen_damage(&child, &spec.nodes));
         let existing = targets.textures.remove(&spec.key);
         let result = {
             timescope::scope!("composition texture target render");
@@ -1287,18 +1627,16 @@ fn rect_key(rect: Rectangle<i32, Physical>) -> (i32, i32, i32, i32) {
 /// `made` holds what [`Builder::composite`] drew for each of them.
 fn below_nodes<'a, E>(
     nodes: &'a [CompositionNode],
-    made: &[Option<(E, Composited)>],
+    made: &[Vec<(E, Composited)>],
 ) -> Vec<BelowNode<'a>> {
-    nodes
-        .iter()
-        .zip(made)
-        .rev()
-        .filter_map(|(node, made)| match node {
+    let mut below = Vec::new();
+    for (node, made) in nodes.iter().zip(made).rev() {
+        match node {
             CompositionNode::Windows {
                 windows,
                 offset_x,
                 offset_y,
-            } => Some(BelowNode::Windows {
+            } => below.push(BelowNode::Windows {
                 selection: match windows {
                     Some(ids) => WindowSelection::Ids(ids),
                     None => WindowSelection::Output,
@@ -1306,17 +1644,19 @@ fn below_nodes<'a, E>(
                 offset: (*offset_x, *offset_y).into(),
             }),
             CompositionNode::Layers { layers } => {
-                Some(BelowNode::Layers(layers.iter().rev().copied().collect()))
+                below.push(BelowNode::Layers(layers.iter().rev().copied().collect()))
             }
             CompositionNode::TextureView { .. }
             | CompositionNode::Solid { .. }
-            | CompositionNode::Scene3d(_) => made
-                .as_ref()
-                .map(|(_, composited)| BelowNode::Composited(composited.clone())),
+            | CompositionNode::Scene3d(_) => below.extend(
+                made.iter()
+                    .map(|(_, composited)| BelowNode::Composited(composited.clone())),
+            ),
             // Backdrops never sampled popups.
-            CompositionNode::LayerPopups => None,
-        })
-        .collect()
+            CompositionNode::LayerPopups => {}
+        }
+    }
+    below
 }
 
 /// An offscreen texture a plan renders into, redrawn incrementally.
@@ -1329,6 +1669,8 @@ pub struct TextureTarget {
     /// Bumped whenever the pixels change.
     pub generation: u64,
     states: RenderElementStates,
+    /// Since when the plan does not use the texture; what it shows is stale.
+    unused_since: Option<Instant>,
 }
 
 impl TextureTarget {
@@ -1350,9 +1692,13 @@ impl TextureTarget {
                 )
         });
         // The texture keeps what the previous render left in it, so a reused
-        // target redraws only the damage since then (age 1).
+        // target redraws only the damage since then (age 1). One the plan did
+        // not use for a while missed damage: it redraws completely (age 0).
         let (mut target, age) = match reusable {
-            Some(target) => (target, 1),
+            Some(mut target) => {
+                let age = usize::from(target.unused_since.take().is_none());
+                (target, age)
+            }
             None => (
                 TextureTarget {
                     context: renderer.context_id(),
@@ -1366,6 +1712,7 @@ impl TextureTarget {
                     damage: Arc::new(Mutex::new(DamageBag::new(4))),
                     generation: 0,
                     states: RenderElementStates::default(),
+                    unused_since: None,
                 },
                 0,
             ),
@@ -1406,57 +1753,43 @@ impl TextureTarget {
     fn element(
         &self,
         renderer: &GlesRenderer,
-        geometry: Rectangle<i32, Physical>,
-        scale: Scale<f64>,
+        placement: TexturePlacement,
         alpha: f32,
-    ) -> TextureRenderElement<GlesTexture> {
+    ) -> ExactTextureElement {
         texture_element(
             renderer,
             &self.id,
             &self.texture,
             &self.damage,
-            geometry,
-            scale,
+            placement,
             alpha,
         )
     }
 }
 
-/// A texture element that stretches `texture` over `geometry`.
+/// An element that draws `texture` as `placement` says.
 pub(crate) fn texture_element(
     renderer: &GlesRenderer,
     id: &Id,
     texture: &GlesTexture,
     damage: &Arc<Mutex<DamageBag<i32, Buffer>>>,
-    geometry: Rectangle<i32, Physical>,
-    scale: Scale<f64>,
+    placement: TexturePlacement,
     alpha: f32,
-) -> TextureRenderElement<GlesTexture> {
-    let size = texture.size();
-    let logical: Size<i32, Logical> = (
-        (geometry.size.w as f64 / scale.x).round().max(1.0) as i32,
-        (geometry.size.h as f64 / scale.y).round().max(1.0) as i32,
-    )
-        .into();
-    TextureRenderElement::from_texture_with_damage(
+) -> ExactTextureElement {
+    ExactTextureElement::new(
+        renderer,
         id.clone(),
-        renderer.context_id(),
-        Point::<f64, Physical>::from((geometry.loc.x as f64, geometry.loc.y as f64)),
         texture.clone(),
-        1,
-        Transform::Normal,
-        Some(alpha),
-        Some(Rectangle::from_size((size.w as f64, size.h as f64).into())),
-        Some(logical),
-        None,
         damage.lock().unwrap().snapshot(),
-        Kind::Unspecified,
+        placement,
+        alpha,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssd::paint::PxRect;
 
     #[test]
     fn parses_the_wire_format() {
@@ -1484,6 +1817,7 @@ mod tests {
         match &plan.nodes[3] {
             CompositionNode::Scene3d(scene) => {
                 assert!(scene.antialias);
+                assert_eq!(scene.optimize.front_to_back, FrontToBack::Auto);
                 assert!(matches!(
                     scene.objects[0],
                     Object3d::Plane { double_sided: false, opacity, model, .. }
@@ -1493,6 +1827,48 @@ mod tests {
             other => panic!("unexpected node {other:?}"),
         }
         assert_eq!(plan.selected_window_ids(), HashSet::from(["w1".to_owned()]));
+    }
+
+    #[test]
+    fn front_to_back_is_a_switch_or_auto() {
+        let parse = |optimize: &str| {
+            serde_json::from_str::<Scene3dOptimize>(optimize).map(|value| value.front_to_back)
+        };
+        assert_eq!(parse("{}").unwrap(), FrontToBack::Auto);
+        for (value, expected) in [
+            ("\"auto\"", FrontToBack::Auto),
+            ("true", FrontToBack::Always),
+            ("false", FrontToBack::Never),
+        ] {
+            let optimize = format!("{{\"frontToBack\": {value}}}");
+            assert_eq!(parse(&optimize).unwrap(), expected);
+        }
+        assert!(parse("{\"frontToBack\": \"always\"}").is_err());
+        assert!(parse("{\"frontToBack\": 1}").is_err());
+    }
+
+    #[test]
+    fn unused_textures_stay_a_while_within_a_budget() {
+        let start = Instant::now();
+        let after = |seconds: u64| start + Duration::from_secs(seconds);
+        let unused = [
+            ("old", start, 10),
+            ("new", after(2), 10),
+            ("newer", after(3), 10),
+        ];
+        let kept = |in_use, now, budget| {
+            let mut kept: Vec<_> = lingering_textures(in_use, now, budget, unused)
+                .into_iter()
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept(true, after(3), 100), ["new", "newer", "old"]);
+        assert_eq!(kept(true, after(5), 100), ["new", "newer"]);
+        // The ones used last are the likeliest to come back.
+        assert_eq!(kept(true, after(3), 25), ["new", "newer"]);
+        assert!(kept(true, after(60), 100).is_empty());
+        assert!(kept(false, after(3), 100).is_empty());
     }
 
     #[test]
@@ -1608,12 +1984,16 @@ mod tests {
             self.above_top
         }
 
-        fn texture(&self, _: TextureRenderElement<GlesTexture>) -> Self::Element {
+        fn texture(&self, _: ExactTextureElement) -> Self::Element {
             unreachable!()
         }
 
         fn solid(&self, element: SolidColorRenderElement) -> Self::Element {
             element
+        }
+
+        fn paint(&self, _: StablePaintElement) -> Self::Element {
+            unreachable!()
         }
     }
 
@@ -1755,6 +2135,7 @@ mod tests {
                 CompositionNode::Solid {
                     rect: None,
                     color: [0.0, 0.0, 0.0, 1.0],
+                    style: None,
                 },
             ],
             textures: vec![],
@@ -1777,6 +2158,73 @@ mod tests {
         assert!(!covers);
     }
 
+    fn styled(json: &str) -> (OutputComposition, SolidStyle) {
+        let plan: OutputComposition = serde_json::from_str(&format!(
+            r#"{{ "nodes": [{{ "kind": "solid", "color": [0, 0, 0, 0], "style": {json} }}] }}"#
+        ))
+        .unwrap();
+        let CompositionNode::Solid {
+            style: Some(style), ..
+        } = &plan.nodes[0]
+        else {
+            panic!("a styled solid");
+        };
+        let style = style.clone();
+        (plan, style)
+    }
+
+    #[test]
+    fn a_solids_style_becomes_a_box_in_front_of_its_shadows() {
+        let (plan, style) = styled(
+            r#"{ "borderRadius": 10, "border": { "px": 2, "color": [0.5, 0, 0, 0.5] },
+                 "boxShadow": [
+                    { "y": 4, "blur": 8, "spread": 3, "color": [0, 0, 0, 0.5] },
+                    { "color": [0, 0, 0, 0] }] }"#,
+        );
+        plan.validate().unwrap();
+        let items = style.paint_items([0.0; 4], (100, 60).into(), 2.0);
+        assert_eq!(items.len(), 2, "a shadow nobody sees is left out");
+        let shape = &items[0].geometry;
+        assert_eq!((shape.border, shape.radius), ([4; 4], [20; 4]));
+        assert_eq!(
+            (shape.inner, shape.inner_radius),
+            (PxRect::new(4, 4, 92, 52), [16; 4])
+        );
+        assert_eq!(items[0].border_colors[0], Color::rgba(255, 0, 0, 128));
+        let PaintProgram::Shadow(shadow) = &items[1].program else {
+            panic!("the shadow comes behind");
+        };
+        assert_eq!(
+            (shadow.offset, shadow.spread, shadow.sigma),
+            ([0, 8], 6, 8.0)
+        );
+        let reach = 6 + shadow.blur_extent();
+        assert_eq!(
+            items[1].geometry.draw,
+            PxRect::new(-reach, 8 - reach, 100 + 2 * reach, 60 + 2 * reach)
+        );
+    }
+
+    #[test]
+    fn a_solids_style_is_validated() {
+        for json in [
+            r#"{ "borderRadius": -1 }"#,
+            r#"{ "border": { "px": 5000, "color": [0, 0, 0, 0] } }"#,
+            r#"{ "border": { "px": 1, "color": [2, 0, 0, 0] } }"#,
+            r#"{ "boxShadow": [{ "blur": -1 }] }"#,
+            r#"{ "boxShadow": [{ "x": 1e9 }] }"#,
+        ] {
+            assert!(styled(json).0.validate().is_err(), "{json}");
+        }
+        // More than the box can take is clamped when drawn.
+        let (plan, style) =
+            styled(r#"{ "borderRadius": 900, "border": { "px": 900, "color": [1, 1, 1, 1] } }"#);
+        plan.validate().unwrap();
+        let items = style.paint_items([1.0; 4], (40, 20).into(), 1.0);
+        assert_eq!(items[0].geometry.radius, [10; 4]);
+        assert!(items[0].geometry.inner.is_empty());
+    }
+
     #[test]
     fn backdrops_see_what_the_plan_composes_below_them() {
         let plan = OutputComposition {
@@ -1784,6 +2232,7 @@ mod tests {
                 CompositionNode::Solid {
                     rect: None,
                     color: [0.0, 0.0, 0.0, 1.0],
+                    style: None,
                 },
                 CompositionNode::Windows {
                     windows: Some(vec!["a".into()]),
@@ -1793,6 +2242,7 @@ mod tests {
                 CompositionNode::Solid {
                     rect: None,
                     color: [1.0, 0.0, 0.0, 1.0],
+                    style: None,
                 },
                 CompositionNode::Layers {
                     layers: vec![LayerKind::Top],

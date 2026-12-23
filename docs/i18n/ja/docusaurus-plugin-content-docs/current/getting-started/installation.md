@@ -92,6 +92,8 @@ cd ShojiWM
   実行時に Node.js は必要ありません。
 - コンポジターを `/usr/bin/shoji_wm` に、ランタイムを `/usr/lib/shojiwm` に
   インストールします。
+- コンポジターに **`CAP_SYS_NICE`** ケーパビリティを与えます
+  （[GPU と CPU の優先度](#gpu-と-cpu-の優先度)を参照）。
 - `~/.config/shojiwm` に**デフォルトのユーザー設定**を作成します（既存の設定はそのまま
   残されます）。
 - **Wayland セッションエントリ**を登録するので、**ログインマネージャーに ShojiWM が
@@ -112,6 +114,28 @@ cd ShojiWM
 xdg-desktop-portal（1.22 で確認）は、Access ポータルもある場合にだけスクリーンショットを
 提供します。上記の gtk の既定がそれを提供します。
 
+### GPU と CPU の優先度
+
+ShojiWM は、負荷の高いアプリのせいでコマ落ちしないように、自分の描画をアプリの描画より
+先に処理するよう GPU ドライバーへ求めます。Linux でこれが認められるには
+`CAP_SYS_NICE` ケーパビリティが必要です（Intel では常に必要で、それ以外はドライバーに
+よります）。`install.sh` は `/usr/bin/shoji_wm` にこれを設定し、NixOS module は
+これを持つラッパーを通してセッションを起動します
+（`programs.shojiwm.capSysNice`、既定で有効）。
+
+同じケーパビリティで、メインスレッドと設定を動かすスレッドを、最低のリアルタイム
+CPU 優先度（`SCHED_RR`）にします。アプリの起動中に CPU の空きを待たずに済みます。
+その代わり、長く計算し続ける設定は CPU コアを 1 つ占有します。使わない場合は、
+ShojiWM の環境変数に `SHOJI_REALTIME=0` を設定してください。
+
+ShojiWM から起動したプログラムには引き継がれません。ただし、ケーパビリティは
+インストールされたプログラムに付くので、それを実行できるローカルユーザーなら誰でも、
+スケジューリングの優先度を上げるために使えます。使わない場合は
+`sudo setcap -r /usr/bin/shoji_wm` を実行するか（次のインストールで再び設定されます）、
+`programs.shojiwm.capSysNice = false` を設定してください。その場合も ShojiWM は今まで
+どおり動きます。ケーパビリティがあったかどうかは起動時のログに出ます
+（`CAP_SYS_NICE` で検索してください）。
+
 ### インストールオプション
 
 | フラグ        | 効果                                                |
@@ -121,6 +145,24 @@ xdg-desktop-portal（1.22 で確認）は、Access ポータルもある場合�
 | `--no-config` | ユーザー設定の作成・更新を行わない                  |
 
 `./dist/install.sh --help` でこの一覧を表示できます。
+
+### 画面共有のピッカー
+
+共有する画面やウィンドウは、標準ではポータル自身のウィンドウで選びます。
+設定側が先に答えることもできます（[画面共有](../configuration/screen-sharing.md)を
+参照）。下のプログラムに尋ねるのは、設定がポータルに任せた場合だけです。
+代わりに別のプログラムを使うには、ポータルの環境で `SHOJIWM_PORTAL_PICKER`
+にコマンドを設定します（ポータルは systemd のユーザーサービスとして動くので、
+たとえば `~/.config/environment.d/` に書きます）。ポータルはそれを `sh -c`
+で実行し、標準入力に JSON オブジェクトを1つ書いてから閉じます。中身は
+`app_id`、`prefer`（`"window"` か `"screen"`）、`sources` です。`sources` の
+出力には `id`、`kind: "output"`、`name`、`description`、`x`、`y`、`width`、
+`height`、`refresh_mhz` が、ウィンドウには `id`、`kind: "window"`、`title`、
+`app_id`、`toplevel_identifier`（サムネイル用の `ext-foreign-toplevel-list-v1`
+での識別子）があります。プログラムは選んだソースの `id` を標準出力の1行目に書き、
+終了ステータス 0 で終了します。それ以外の結果はすべて要求のキャンセルになります。
+要求したアプリが先にセッションを閉じた場合、ポータルはそのプログラムと、
+それが起動したものをすべて終了させます。
 
 ## NixOS / flakes
 
@@ -266,7 +308,7 @@ package を指定できます。既定値は `pkgs.xwayland-satellite` です。
 ## 実行
 
 - **ログインマネージャーから:** セッションとして **ShojiWM** を選んでログインします。
-- **TTY から:** `shoji_wm --tty` を実行します。
+- **TTY から:** `shojiwm-session` を実行します。入っていない環境では `shoji_wm --tty` です。
 - **開発（ネストしたウィンドウ）:** ソースツリーで
   `cargo run --release -p shoji_wm -- --dev` を実行します。現在のセッションを抜けずに
   反復開発できて便利です。

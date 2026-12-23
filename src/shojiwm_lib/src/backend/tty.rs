@@ -39,7 +39,7 @@ use smithay::{
                 },
             },
             gles::{GlesError, GlesFrame, GlesRenderer, GlesTexture},
-            utils::{CommitCounter, DamageSet, OpaqueRegions},
+            utils::{CommitCounter, DamageBag, DamageSet, OpaqueRegions},
         },
         session::{Session, libseat::LibSeatSession},
     },
@@ -2741,6 +2741,9 @@ fn schedule_powered_off_frame_callbacks(
         let sequence = surface.frame_callback_sequence;
         let output = surface.output.clone();
         let now = Duration::from(state.clock.now());
+        // A dark output never repaints; its windows' FIFO barriers clear with these
+        // throttled frame callbacks, so their clients keep going as slowly.
+        state.signal_post_repaint_barriers(&output);
         state.send_primary_frame_callbacks_for_output(&output, now, Some(sequence));
         let _ = state.display_handle.flush_clients();
         TimeoutAction::ToDuration(POWERED_OFF_FRAME_CALLBACK_INTERVAL)
@@ -2881,7 +2884,23 @@ pub fn device_added(
 
     let egl = unsafe { EGLDisplay::new(gbm.clone()) }
         .map_err(|error| driver_load_error(path, "initialize EGL", &error))?;
-    let ctx = EGLContext::new_with_priority(&egl, ContextPriority::High)?;
+    // The driver does not report a refused priority, so the log says what decides it.
+    let sys_nice = crate::gpu_priority::is_permitted();
+    let ctx = crate::gpu_priority::with_privilege(|| {
+        EGLContext::new_with_priority(&egl, ContextPriority::High)
+    })?;
+    if sys_nice {
+        info!(
+            ?node,
+            "asked for a high-priority GPU context with CAP_SYS_NICE"
+        );
+    } else {
+        info!(
+            ?node,
+            "asked for a high-priority GPU context without CAP_SYS_NICE; the kernel may refuse \
+             it, and busy clients can then delay frames"
+        );
+    }
     let mut renderer = unsafe { GlesRenderer::new(ctx)? };
     // Only the GPU clients render with (the first one opened, which hosts the dmabuf global)
     // binds the display. Binding it on another GPU advertises that GPU's `wl_drm`: on a hybrid
@@ -3335,6 +3354,7 @@ mod window_backdrop_effect_tests {
                     textures: Default::default(),
                 })],
                 alpha: EffectAlphaMode::Preserve,
+                optimize: Default::default(),
             },
             outsets: Default::default(),
             region: Default::default(),
@@ -3478,6 +3498,31 @@ mod window_backdrop_effect_tests {
             "inside the window: {inside:?}"
         );
         assert_eq!(pixel(2, 2), [255, 255, 255], "outside the window");
+    }
+}
+
+#[cfg(test)]
+mod capture_mirror_tests {
+    use super::{CAPTURE_MIRROR_LINGER, capture_mirror_wanted};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_mirror_bridges_the_frames_between_two_captures() {
+        let last = Instant::now();
+        // Nobody captures.
+        assert!(!capture_mirror_wanted(false, None, last));
+        assert!(capture_mirror_wanted(true, None, last));
+        // 60 fps of 120 Hz, then 10 fps: the next capture is still expected.
+        for gap in [8, 100] {
+            let now = last + Duration::from_millis(gap);
+            assert!(capture_mirror_wanted(false, Some(last), now));
+        }
+        // The capture has ended.
+        assert!(!capture_mirror_wanted(
+            false,
+            Some(last),
+            last + CAPTURE_MIRROR_LINGER
+        ));
     }
 }
 
@@ -4951,6 +4996,7 @@ render_elements! {
     RelocatedText=RelocateRenderElement<crate::backend::text::DecorationTextureElements>,
     TransformedText=RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<crate::backend::text::DecorationTextureElements>>>,
     Snapshot=TextureRenderElement<GlesTexture>,
+    Composited=crate::backend::exact_texture::ExactTextureElement,
     TransformedSnapshot=RelocateRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
     Damage=crate::backend::damage::DamageOnlyElement,
     Blink=SolidColorRenderElement,
@@ -4978,6 +5024,7 @@ fn tty_render_element_name(element: &TtyRenderElements) -> &'static str {
         TtyRenderElements::RelocatedText(_) => "RelocatedText",
         TtyRenderElements::TransformedText(_) => "TransformedText",
         TtyRenderElements::Snapshot(_) => "Snapshot",
+        TtyRenderElements::Composited(_) => "Composited",
         TtyRenderElements::TransformedSnapshot(_) => "TransformedSnapshot",
         TtyRenderElements::Damage(_) => "Damage",
         TtyRenderElements::Blink(_) => "Blink",
@@ -5001,6 +5048,30 @@ pub struct OutputCaptureMirror {
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     transform: Transform,
+    /// Identity of the element the mirror is drawn through, and what changed
+    /// in it per render: the passes that sample the mirror redraw only that.
+    id: Id,
+    damage: DamageBag<i32, Buffer>,
+    /// When a capture last asked for the mirror.
+    last_capture_at: Instant,
+}
+
+/// How long the mirror outlives the last capture. A capture slower than the
+/// output leaves frames without one in between; dropping the mirror there
+/// would redraw the whole scene for the display and again for the next
+/// capture.
+const CAPTURE_MIRROR_LINGER: Duration = Duration::from_millis(500);
+
+/// Whether this frame goes through the capture mirror: a capture is waiting
+/// for it, or one was recent enough that the next is expected.
+fn capture_mirror_wanted(
+    capture_pending: bool,
+    last_capture_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    capture_pending
+        || last_capture_at
+            .is_some_and(|last| now.saturating_duration_since(last) < CAPTURE_MIRROR_LINGER)
 }
 
 /// `(textures, render element states)` from an output-capture mirror pass.
@@ -5015,6 +5086,7 @@ fn render_output_capture_mirror(
     output: &Output,
     elements: &[TtyRenderElements],
     clear_color: [f32; 4],
+    capture_pending: bool,
 ) -> OutputCaptureMirrorRenderResult {
     let Some(mode) = output.current_mode() else {
         return Ok(None);
@@ -5044,12 +5116,18 @@ fn render_output_capture_mirror(
             size,
             scale,
             transform,
+            id: Id::new(),
+            damage: DamageBag::new(4),
+            last_capture_at: Instant::now(),
         });
     }
 
     let Some(mirror) = mirror.as_mut() else {
         return Ok(None);
     };
+    if capture_pending {
+        mirror.last_capture_at = Instant::now();
+    }
     let mirror_logical_size: Size<i32, Logical> = (
         ((size.w as f64) / scale.x.abs().max(0.0001)).round() as i32,
         ((size.h as f64) / scale.y.abs().max(0.0001)).round() as i32,
@@ -5058,26 +5136,37 @@ fn render_output_capture_mirror(
     let mirror_src = Rectangle::<f64, Logical>::from_size((size.w as f64, size.h as f64).into());
     let mirror_render_states = {
         let mut target = renderer.bind(&mut mirror.texture)?;
-        mirror
-            .damage_tracker
-            .render_output(
-                renderer,
-                &mut target,
-                0,
-                elements,
-                Color32F::new(
-                    clear_color[0],
-                    clear_color[1],
-                    clear_color[2],
-                    clear_color[3],
-                ),
-            )?
-            .states
+        // The texture holds the previous frame, so only what changed since is
+        // redrawn, and backdrop effects keep their cached captures. That needs
+        // the mirror to see every frame: some damage is announced only once.
+        let age = if recreate { 0 } else { 1 };
+        let rendered = mirror.damage_tracker.render_output(
+            renderer,
+            &mut target,
+            age,
+            elements,
+            Color32F::new(
+                clear_color[0],
+                clear_color[1],
+                clear_color[2],
+                clear_color[3],
+            ),
+        )?;
+        if let Some(damage) = rendered.damage {
+            // The mirror is upright and unscaled: its pixels are the output's.
+            mirror.damage.add(damage.iter().map(|rect| {
+                Rectangle::new(
+                    (rect.loc.x, rect.loc.y).into(),
+                    (rect.size.w, rect.size.h).into(),
+                )
+            }));
+        }
+        rendered.states
     };
 
     let make_element = || {
-        TextureRenderElement::from_static_texture(
-            Id::new(),
+        TextureRenderElement::from_texture_with_damage(
+            mirror.id.clone(),
             renderer.context_id(),
             (0.0, 0.0),
             mirror.texture.clone(),
@@ -5087,6 +5176,7 @@ fn render_output_capture_mirror(
             Some(mirror_src),
             Some(mirror_logical_size),
             None,
+            mirror.damage.snapshot(),
             Kind::Unspecified,
         )
     };
@@ -5114,9 +5204,9 @@ impl<'a> ProfiledTtyRenderElement<'a> {
             TtyRenderElements::Text(_)
             | TtyRenderElements::RelocatedText(_)
             | TtyRenderElements::TransformedText(_) => "tty-element-text-draw",
-            TtyRenderElements::Snapshot(_) | TtyRenderElements::TransformedSnapshot(_) => {
-                "tty-element-snapshot-draw"
-            }
+            TtyRenderElements::Snapshot(_)
+            | TtyRenderElements::TransformedSnapshot(_)
+            | TtyRenderElements::Composited(_) => "tty-element-snapshot-draw",
             TtyRenderElements::Damage(_) => "tty-element-damage-draw",
             TtyRenderElements::Blink(_) => "tty-element-blink-draw",
             TtyRenderElements::Decoration(_)
@@ -5862,7 +5952,7 @@ fn render_surface(
             );
         }
         if state.take_full_damage(&output.name()) {
-            extra_damage.push(crate::ssd::LogicalRect::new(
+            extra_damage.add(crate::ssd::LogicalRect::new(
                 output_geo.loc.x,
                 output_geo.loc.y,
                 output_geo.size.w,
@@ -5885,6 +5975,7 @@ fn render_surface(
         )
     };
     let mut newly_ready_initial_focus_window_ids = Vec::new();
+    let capture_waits_for_next_vblank;
     let composition_plan = state.output_composition_plan(output.name().as_str());
     let composition_all_windows = if composition_plan.selected_window_ids().is_empty() {
         Vec::new()
@@ -6296,7 +6387,7 @@ fn render_surface(
         // dropping these here is safe and keeps scanout steady.
         if fullscreen_window.is_none() {
             content_elements.extend(
-                damage::elements_for_output(&extra_damage, output_geo)
+                damage::elements_for_output(extra_damage.rects(), output_geo)
                     .into_iter()
                     .map(TtyRenderElements::Damage),
             );
@@ -6473,11 +6564,19 @@ fn render_surface(
         };
         let cursor_visible = !cursor_elements.is_empty();
 
-        let use_capture_mirror = screencopy_state.has_screencopy_for_output(&output)
+        let capture_pending = screencopy_state.has_screencopy_for_output(&output)
             || crate::backend::image_copy_capture_render::has_pending_output_capture(
                 image_copy_capture_pending,
                 &output,
             );
+        let use_capture_mirror = capture_mirror_wanted(
+            capture_pending,
+            state
+                .output_capture_mirrors
+                .get(output.name().as_str())
+                .map(|mirror| mirror.last_capture_at),
+            Instant::now(),
+        );
         let mut mirrored_capture_content = None;
         let mut mirrored_display_content = None;
         let mut mirrored_render_states = None;
@@ -6491,6 +6590,7 @@ fn render_surface(
                 &output,
                 &content_for_capture,
                 state.clear_color,
+                capture_pending,
             ) {
                 Ok(Some((capture_element, display_element, render_states))) => {
                     mirrored_capture_content = Some(vec![capture_element]);
@@ -6522,15 +6622,16 @@ fn render_surface(
 
         {
             timescope::scope!("tty screencopy output");
-            crate::backend::screencopy_render::process_screencopy_queue_for_output(
-                screencopy_state,
-                loop_handle,
-                &mut *renderer,
-                &output,
-                capture_content_for_output,
-                &cursor_elements,
-                Some(frame_target),
-            );
+            capture_waits_for_next_vblank =
+                crate::backend::screencopy_render::process_screencopy_queue_for_output(
+                    screencopy_state,
+                    loop_handle,
+                    &mut *renderer,
+                    &output,
+                    capture_content_for_output,
+                    &cursor_elements,
+                    Some(frame_target),
+                );
         }
         // Phase 5b-ii: serve ext-image-copy-capture-v1 frames for this output
         // alongside the existing wlr-screencopy queue.
@@ -7584,6 +7685,12 @@ fn render_surface(
 
         captured_blink_damage
     };
+
+    // An unchanged screen is not flipped, so nothing else would bring this output
+    // back to serve the copy.
+    if capture_waits_for_next_vblank {
+        state.schedule_output_redraw(&output.name());
+    }
 
     for window_id in newly_ready_initial_focus_window_ids {
         state.apply_pending_initial_focus_for_window(&window_id);
@@ -11086,9 +11193,14 @@ fn backdrop_items_capture_scene(
             }
             BackdropItem::Composited(composited) => {
                 scene.push(
-                    match composited.capture_element(renderer, capture_origin_physical, scale) {
-                        CompositedElement::Texture(element) => TtyRenderElements::Snapshot(element),
+                    match composited.capture_element(renderer, capture_origin_physical) {
+                        CompositedElement::Texture(element) => {
+                            TtyRenderElements::Composited(element)
+                        }
                         CompositedElement::Solid(element) => TtyRenderElements::Blink(element),
+                        CompositedElement::Paint(element) => TtyRenderElements::Decoration(
+                            crate::backend::decoration::DecorationSceneElements::Paint(element),
+                        ),
                     },
                 );
             }
@@ -12360,13 +12472,24 @@ fn custom_background_framebuffer_effect_elements_for_layer(
             hasher.finish()
         };
         if state.cached_layer_source(signature).is_none() {
-            match capture_scene_texture_for_effect(
+            let uncopied = window_render::layer_surface_texture_as_captured(
                 renderer,
-                "tty-layer-behind-source",
-                layer_source_geo,
+                output,
+                layer_surface,
                 scale,
+                &slot.effect,
                 &scene,
-            ) {
+                layer_source_geo.size,
+            );
+            match uncopied.or_else(|| {
+                capture_scene_texture_for_effect(
+                    renderer,
+                    "tty-layer-behind-source",
+                    layer_source_geo,
+                    scale,
+                    &scene,
+                )
+            }) {
                 Some(texture) => state.set_layer_source(signature, texture),
                 // Nothing to mask with yet (e.g. the first frame after the
                 // layer maps): skip the effect for this frame.
@@ -14682,7 +14805,7 @@ pub fn refresh_tty_output_color_modes(state: &mut crate::state::ShojiWM) -> bool
             if let Some(geometry) = state.space.output_geometry(output) {
                 state
                     .pending_decoration_damage
-                    .push(crate::ssd::LogicalRect::new(
+                    .add(crate::ssd::LogicalRect::new(
                         geometry.loc.x,
                         geometry.loc.y,
                         geometry.size.w,
@@ -15043,6 +15166,10 @@ fn schedule_estimated_vblank_callback(
                         "tty frame liveness: estimated vblank sending primary-only callbacks",
                     );
                 }
+                // A latching deadline passed with nothing to repaint: the FIFO barriers
+                // of what the output shows clear all the same, else a client whose
+                // frame brought no damage waits for them until something else repaints.
+                state.signal_post_repaint_barriers(&output);
                 state.send_primary_frame_callbacks_for_output(
                     &output,
                     callback_time,
@@ -15275,7 +15402,7 @@ struct TtyScene<'a> {
     /// The topmost window is fullscreen (`fullscreen_window_above_top`), even
     /// when it does not own the stack: Top layers stay behind it.
     fullscreen_above_top: bool,
-    extra_damage: &'a mut Vec<crate::ssd::LogicalRect>,
+    extra_damage: &'a mut crate::backend::damage::PendingDamage,
     newly_ready_initial_focus_window_ids: &'a mut Vec<String>,
     /// Windows a plan picked by id this frame; they get frame callbacks.
     composition_windows: &'a mut std::collections::HashSet<String>,
@@ -15505,8 +15632,9 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
     fn offscreen_damage(
         &mut self,
         ctx: &crate::backend::composition::SceneContext,
+        nodes: &[crate::backend::composition::CompositionNode],
     ) -> Vec<TtyRenderElements> {
-        damage::elements_for_output(self.extra_damage, ctx.output_geo)
+        damage::elements_for_texture(self.extra_damage, nodes, ctx.output_geo)
             .into_iter()
             .map(TtyRenderElements::Damage)
             .collect()
@@ -15544,8 +15672,11 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
         );
     }
 
-    fn texture(&self, element: TextureRenderElement<GlesTexture>) -> TtyRenderElements {
-        TtyRenderElements::Snapshot(element)
+    fn texture(
+        &self,
+        element: crate::backend::exact_texture::ExactTextureElement,
+    ) -> TtyRenderElements {
+        TtyRenderElements::Composited(element)
     }
 
     fn solid(
@@ -15553,6 +15684,12 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
         element: smithay::backend::renderer::element::solid::SolidColorRenderElement,
     ) -> TtyRenderElements {
         TtyRenderElements::Blink(element)
+    }
+
+    fn paint(&self, element: crate::backend::paint::StablePaintElement) -> TtyRenderElements {
+        TtyRenderElements::Decoration(crate::backend::decoration::DecorationSceneElements::Paint(
+            element,
+        ))
     }
 }
 
@@ -15625,7 +15762,7 @@ fn tty_window_stack_elements(
         snapshot_dirty_window_ids;
     let transform_snapshot_window_ids: &mut std::collections::HashSet<String> =
         transform_snapshot_window_ids;
-    let extra_damage: &mut Vec<crate::ssd::LogicalRect> = extra_damage;
+    let extra_damage: &mut crate::backend::damage::PendingDamage = extra_damage;
     let newly_ready_initial_focus_window_ids: &mut Vec<String> =
         newly_ready_initial_focus_window_ids;
     let spike_threshold_ms = *spike_threshold_ms;
@@ -15913,10 +16050,10 @@ fn tty_window_stack_elements(
                 if use_full_window_snapshot && window_has_snapshot_damage {
                     frame_had_transform_snapshot_damage = true;
                 }
-                extra_damage.push(transformed_root_rect(
-                    decoration.layout.root.rect,
-                    decoration.visual_transform,
-                ));
+                extra_damage.add_window(
+                    &decoration.snapshot.id,
+                    transformed_root_rect(decoration.layout.root.rect, decoration.visual_transform),
+                );
             }
             if !primary {
             } else if use_full_window_snapshot {
@@ -16231,10 +16368,10 @@ fn tty_window_stack_elements(
                 let icon_started_at = Instant::now();
                 for (order, element) in decoration::ordered_icon_elements_for_window(
                     &mut *renderer,
-                    space,
                     window_decorations,
-                    output,
                     window,
+                    output_geo,
+                    scale,
                     if use_full_window_snapshot {
                         1.0
                     } else {
@@ -16317,10 +16454,10 @@ fn tty_window_stack_elements(
                 let text_started_at = Instant::now();
                 for (order, element) in decoration::ordered_text_elements_for_window(
                     &mut *renderer,
-                    space,
                     window_decorations,
-                    output,
                     window,
+                    output_geo,
+                    scale,
                     if use_full_window_snapshot {
                         1.0
                     } else {
@@ -17482,10 +17619,10 @@ fn tty_window_stack_elements(
 
                 for (order, element) in decoration::ordered_icon_elements_for_window(
                     &mut *renderer,
-                    space,
                     window_decorations,
-                    output,
                     window,
+                    output_geo,
+                    scale,
                     source_alpha,
                 )? {
                     source_ui_elements.extend(
@@ -17497,10 +17634,10 @@ fn tty_window_stack_elements(
 
                 for (order, element) in decoration::ordered_text_elements_for_window(
                     &mut *renderer,
-                    space,
                     window_decorations,
-                    output,
                     window,
+                    output_geo,
+                    scale,
                     source_alpha,
                 )? {
                     source_ui_elements.extend(

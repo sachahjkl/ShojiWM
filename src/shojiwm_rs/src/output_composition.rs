@@ -49,7 +49,8 @@ use std::rc::Rc;
 
 use shojiwm_lib::{
     backend::composition::{
-        CompositionNode, Object3d, OutputComposition, RectF, Scene3dSpec, TextureSpec,
+        CompositionNode, FrontToBack, Object3d, OutputComposition, RectF, Scene3dOptimize,
+        Scene3dSpec, SolidBorder, SolidShadow as SolidShadowSpec, SolidStyle, TextureSpec,
     },
     ssd::{Color, WaylandOutputSnapshot},
 };
@@ -289,6 +290,19 @@ impl TextureView {
 pub struct Solid {
     color: CompositionColor,
     rect: Option<CompositionRect>,
+    border_radius: f64,
+    border: Option<(f64, CompositionColor)>,
+    box_shadow: Vec<SolidShadow>,
+}
+
+/// A shadow of a [`Solid`], in logical pixels, like CSS `box-shadow`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SolidShadow {
+    pub x: f64,
+    pub y: f64,
+    pub blur: f64,
+    pub spread: f64,
+    pub color: CompositionColor,
 }
 
 impl Solid {
@@ -296,7 +310,52 @@ impl Solid {
         Self {
             color: color.into(),
             rect: None,
+            border_radius: 0.0,
+            border: None,
+            box_shadow: Vec::new(),
         }
+    }
+
+    /// Rounded corners, in logical pixels.
+    pub fn border_radius(mut self, radius: f64) -> Self {
+        self.border_radius = radius;
+        self
+    }
+
+    /// A border inside the rect, `px` logical pixels wide. With a transparent
+    /// `color` only the ring shows.
+    pub fn border(mut self, px: f64, color: impl Into<CompositionColor>) -> Self {
+        self.border = Some((px, color.into()));
+        self
+    }
+
+    /// Adds a shadow around the rect (never under it); the first is on top.
+    pub fn box_shadow(mut self, shadow: SolidShadow) -> Self {
+        self.box_shadow.push(shadow);
+        self
+    }
+
+    fn style(&self) -> Option<SolidStyle> {
+        (self.border_radius != 0.0 || self.border.is_some() || !self.box_shadow.is_empty()).then(
+            || SolidStyle {
+                border_radius: self.border_radius,
+                border: self.border.map(|(px, color)| SolidBorder {
+                    px,
+                    color: color.premultiplied(),
+                }),
+                box_shadow: self
+                    .box_shadow
+                    .iter()
+                    .map(|shadow| SolidShadowSpec {
+                        x: shadow.x,
+                        y: shadow.y,
+                        blur: shadow.blur,
+                        spread: shadow.spread,
+                        color: shadow.color.premultiplied(),
+                    })
+                    .collect(),
+            },
+        )
     }
 
     pub fn rect(mut self, rect: CompositionRect) -> Self {
@@ -313,6 +372,7 @@ pub struct Scene3D {
     rect: Option<CompositionRect>,
     clear_color: CompositionColor,
     antialias: bool,
+    optimize: Scene3dOptimize,
     planes: Vec<Plane>,
 }
 
@@ -323,6 +383,7 @@ impl Scene3D {
             rect: None,
             clear_color: CompositionColor::TRANSPARENT,
             antialias: true,
+            optimize: Scene3dOptimize::default(),
             planes: Vec::new(),
         }
     }
@@ -341,6 +402,15 @@ impl Scene3D {
     /// Multisampled edges (default true).
     pub fn antialias(mut self, antialias: bool) -> Self {
         self.antialias = antialias;
+        self
+    }
+
+    /// Whether the opaque parts of planes are drawn front to back, so parts
+    /// hidden behind other planes are skipped (`optimize: { frontToBack }`):
+    /// `true`, `false` or the default [`FrontToBack::Auto`], which does so as
+    /// far as the result stays the same.
+    pub fn front_to_back(mut self, mode: impl Into<FrontToBack>) -> Self {
+        self.optimize.front_to_back = mode.into();
         self
     }
 
@@ -939,6 +1009,7 @@ impl PlanBuilder {
             OutputNode::Solid(solid) => CompositionNode::Solid {
                 rect: rect(solid.rect)?,
                 color: solid.color.premultiplied(),
+                style: solid.style(),
             },
             OutputNode::Scene3D(scene) => {
                 let objects = scene
@@ -961,6 +1032,7 @@ impl PlanBuilder {
                     view: matrix(&scene.camera.view, "camera.view")?,
                     clear_color: scene.clear_color.premultiplied(),
                     antialias: scene.antialias,
+                    optimize: scene.optimize,
                     objects,
                 })
             }
@@ -1037,7 +1109,8 @@ mod tests {
             plan.nodes[0],
             CompositionNode::Solid {
                 rect: None,
-                color: [0.5, 0.25, 0.0, 0.5]
+                color: [0.5, 0.25, 0.0, 0.5],
+                style: None,
             }
         );
     }

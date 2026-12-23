@@ -69,12 +69,27 @@ COMPOSITOR.rendering.composition = (output: OutputInfo) => CompositionRenderable
 
 ### `<Solid>`
 
-単色の塗り。
+単色の塗り。角丸・枠線・影も付けられます。
 
 | Prop | 型 | |
 | --- | --- | --- |
 | `color` | *signal* `CompositionColor` | `"#rgb"`・`"#rgba"`・`"#rrggbb"`・`"#rrggbbaa"`、または 0〜1 の `[r, g, b, a]`。 |
 | `x`, `y`, `width`, `height` | *signal* `number` | `<TextureView>` と同じ。 |
+| `borderRadius` | *signal* `number` | 角の丸み（論理ピクセル）。 |
+| `border` | *signal* `{ px, color }` | 矩形の内側に引く枠線。 |
+| `boxShadow` | *signal* `{ x?, y?, blur?, spread?, color }`、またはその配列 | 矩形の周りの影。CSS と同じく矩形の下には描かれず、先頭が一番上です。 |
+
+`color` を透明にすると枠線と影だけが残るので、選択枠になります。
+
+```tsx
+<Solid
+  x={rect.x - 6} y={rect.y - 6} width={rect.width + 12} height={rect.height + 12}
+  color="#00000000"
+  borderRadius={18}
+  border={{ px: 3, color: "#d0bcff" }}
+  boxShadow={{ blur: 24, color: "#d0bcff66" }}
+/>
+```
 
 ### `<Scene3D>`
 
@@ -87,10 +102,35 @@ COMPOSITOR.rendering.composition = (output: OutputInfo) => CompositionRenderable
 | `x`, `y`, `width`, `height` | *signal* `number` | シーンのビューポート。省略すると全体。 |
 | `clearColor` | *signal* `CompositionColor` | 平面の背後（既定は透明）。 |
 | `antialias` | *signal* `boolean` | 4x マルチサンプルのエッジ（既定 true）。 |
+| `optimize` | *signal* `{ frontToBack?: boolean \| "auto" }` | コンポジターが使ってよい[近道](#手前から描く)（既定 `"auto"`）。 |
 
-平面は奥から手前の順に描かれ、半透明の平面は奥のものの上にブレンドされます。
+一番手前の平面が奥のものを隠し、半透明の平面は奥のものの上にブレンドされます。
 テクスチャの完全に透明な部分（ウィンドウのテクスチャの影の余白など）は奥のものを
 隠しません。同じ深さの平面はちらつくので、重なる平面は z をずらしてください。
+
+マルチサンプルは 4K の出力では重い処理です。滑らかになるのは平面の縁だけなので、影用の余白を
+持つ[ウィンドウのテクスチャ](./output-composition-recipes.md#ウィンドウごとのテクスチャ)のように周囲が
+透明な平面では、見た目が変わりません。その場合は、既定のウィンドウスイッチャーのように
+`antialias={false}` にしてください。
+
+#### 手前から描く
+
+平面が重なる場面では、ゲームと同じように不透明な部分を手前から順に描き、隠れる部分の描画を
+省けます。大きな平面が何枚も重なるほど効果があります。半透明の部分は常に奥から順に重ねます。
+
+```tsx
+<Scene3D camera={camera} optimize={{ frontToBack: "auto" }}>
+```
+
+| `frontToBack` | 動作 |
+| --- | --- |
+| `"auto"`（既定） | 結果が変わらない範囲で使う。平面が交差したり、同じ平面で重なったりするシーンでは、省ける量が少し減る |
+| `true` | どのシーンでも最大限に省く。半透明の部分がほかの平面とちょうど同じ位置にあると、消えることがある |
+| `false` | 使わない |
+
+省略した場合も `"auto"` です。設定を読む人が気づけるように、既定の設定のウィンドウスイッチャーには
+`"auto"` を明示しています。シーンの表示がおかしいときは、`false` にすると原因がこの近道かどうかを
+確かめられます。
 
 ### `<Plane>`
 

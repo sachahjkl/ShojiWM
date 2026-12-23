@@ -11,10 +11,10 @@
  * looks with and without focus, and for a moment after a window takes focus
  * its border grows thicker.
  *
- * What is behind a window is blurred under it, so a translucent client (kitty
- * with `background_opacity`) and the title bar show it frosted. One sheet
- * behind the whole window: blurring only the visible strips would cost more
- * captures, and an opaque client simply hides it.
+ * What is behind a terminal (`BLURRED_APPS`) is blurred under it, so one with
+ * `background_opacity` shows it frosted. Other windows go without: the blur
+ * is computed behind an opaque client too, where nobody sees it, and at a high
+ * refresh rate that is a large part of the GPU's time.
  */
 import {
   AppIcon,
@@ -79,8 +79,8 @@ export interface FrameOptions {
   window: WaylandWindow;
   /** The frame's rect on screen (logical px). */
   rect: ReadonlySignal<ManagedWindowRect>;
-  /** The window is drawn into a texture of its own (the switcher). */
-  backdropless: boolean;
+  /** True while the window is drawn into a texture of its own (the switcher, the overview). */
+  backdropless: ReadonlySignal<boolean>;
   /** Takes the place of the shadow while it holds one (the switcher's pick). */
   shadow?: MaybeSignal<BoxShadowValue[] | undefined>;
 }
@@ -93,18 +93,25 @@ const FROSTED = compileEffect({
   capturePadding: 24,
   invalidate: { kind: "on-source-damage-box", damagePadding: 8 },
   alpha: "preserve",
-  pipeline: [dualKawaseBlur({ radius: 4, passes: 2 })],
+  pipeline: [dualKawaseBlur({ radius: 4, passes: 2, scale: 0.25 })],
 });
+
+/**
+ * App ids of the windows that get the blur. Add any other app whose windows
+ * are translucent; without it, what is behind them shows through sharp.
+ */
+const BLURRED_APPS: readonly string[] = ["kitty", "ghostty", "com.mitchellh.ghostty"];
 
 /** How opaque the title bar is over the blur. */
 const TITLE_BAR_ALPHA = 1.0;
 
 /**
- * The window's content over the blurred backdrop; without one (inside the
- * switcher's textures) there is nothing behind to blur.
+ * The window's content, over the blurred backdrop for `BLURRED_APPS`. Inside
+ * the switcher's textures there is nothing behind to blur.
  */
 function frosted(options: FrameOptions, children: CompositionRenderable[]): CompositionRenderable {
-  if (options.backdropless) {
+  // In this order: a window without the blur is not rebuilt as `backdropless` changes.
+  if (!BLURRED_APPS.includes(options.window.appId() ?? "") || options.backdropless()) {
     return (
       <Box direction="column" style={{ flexGrow: 1 }}>
         {children}
@@ -498,7 +505,7 @@ export function Md3Frame(options: FrameOptions): CompositionRenderable {
       interaction={{ resizeHitArea: maximized ? NO_RESIZE : FRAME_RESIZE }}
     >
       {frosted(options, [
-        <TitleBar window={window} alpha={options.backdropless ? 1 : TITLE_BAR_ALPHA} />,
+        <TitleBar window={window} alpha={TITLE_BAR_ALPHA < 1 && options.backdropless() ? 1 : TITLE_BAR_ALPHA} />,
         <ClientWindow />,
       ])}
     </WindowBorder>

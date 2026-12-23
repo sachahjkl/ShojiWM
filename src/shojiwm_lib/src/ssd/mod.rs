@@ -1222,6 +1222,31 @@ pub enum EffectAlphaMode {
     Preserve,
 }
 
+/// How freely an effect's pipeline may be processed in fewer steps than written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EffectOptimize {
+    /// Whether a shader stage right after a reduced-resolution blur may get the blur's small
+    /// texture as `tex` instead of one scaled back up.
+    pub low_resolution_input: LowResolutionInput,
+}
+
+/// See [`EffectOptimize::low_resolution_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LowResolutionInput {
+    /// Only for shaders where the result is the same apart from rounding.
+    #[default]
+    Auto,
+    /// For any shader.
+    Always,
+    Never,
+}
+
+impl From<bool> for LowResolutionInput {
+    fn from(allowed: bool) -> Self {
+        if allowed { Self::Always } else { Self::Never }
+    }
+}
+
 /// How the compositor treats the opaque region a client declared on its
 /// surface (`wl_surface.set_opaque_region`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -1260,6 +1285,7 @@ pub struct CompiledEffect {
     /// layer source is referenced): implicit switching would silently change
     /// edge-artifact handling the moment a texture input is added.
     pub alpha: EffectAlphaMode,
+    pub optimize: EffectOptimize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1313,10 +1339,42 @@ pub struct WindowEffectConfig {
     pub behind_subsurfaces: Option<WindowEffectSlot>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackdropBlur {
     pub radius: i32,
     pub passes: i32,
+    /// Resolution the blur is processed at, relative to its input. The width
+    /// of the blur does not depend on it. See [`Self::clamp_scale`].
+    pub scale: f32,
+}
+
+impl BackdropBlur {
+    /// Keeps `scale` in the supported `0.1..=1.0`; anything unusable means full resolution.
+    pub fn clamp_scale(scale: f32) -> f32 {
+        if scale.is_finite() {
+            scale.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// The scale when the blur really runs below full resolution.
+    pub fn reduced_scale(&self) -> Option<f32> {
+        (self.radius > 0 && self.passes > 0 && self.scale < 1.0).then_some(self.scale)
+    }
+}
+
+impl EffectStage {
+    /// Whether this stage reads the backdrop itself, not just the output of the stage before it.
+    fn uses_backdrop(&self) -> bool {
+        match self {
+            Self::Blend { input, .. } => input.uses_backdrop(),
+            Self::Shader(shader) => shader.textures.values().any(EffectInput::uses_backdrop),
+            Self::Unit(effect) => effect.uses_backdrop_input(),
+            Self::RenderTo { effect, .. } => effect.uses_backdrop_input(),
+            _ => false,
+        }
+    }
 }
 
 impl CompiledEffect {
@@ -1341,16 +1399,19 @@ impl CompiledEffect {
     }
 
     pub fn uses_backdrop_input(&self) -> bool {
-        self.input.uses_backdrop()
-            || self.pipeline.iter().any(|stage| match stage {
-                EffectStage::Blend { input, .. } => input.uses_backdrop(),
-                EffectStage::Shader(shader) => {
-                    shader.textures.values().any(EffectInput::uses_backdrop)
-                }
-                EffectStage::Unit(effect) => effect.uses_backdrop_input(),
-                EffectStage::RenderTo { effect, .. } => effect.uses_backdrop_input(),
-                _ => false,
-            })
+        self.input.uses_backdrop() || self.pipeline.iter().any(EffectStage::uses_backdrop)
+    }
+
+    /// The scale of a leading reduced-resolution blur that is the only reader of the backdrop.
+    /// The backdrop can then be captured small to begin with.
+    pub fn reduced_backdrop_scale(&self) -> Option<f32> {
+        let (EffectInput::Backdrop, Some((EffectStage::DualKawaseBlur(blur), rest))) =
+            (&self.input, self.pipeline.split_first())
+        else {
+            return None;
+        };
+        blur.reduced_scale()
+            .filter(|_| !rest.iter().any(EffectStage::uses_backdrop))
     }
 
     pub fn uses_xray_backdrop_input(&self) -> bool {
@@ -1390,6 +1451,18 @@ impl CompiledEffect {
                 }
                 EffectStage::Unit(effect) => effect.uses_layer_source_input(),
                 EffectStage::RenderTo { effect, .. } => effect.uses_layer_source_input(),
+                _ => false,
+            })
+    }
+
+    /// Whether some pipeline in here starts from the layer itself, rather than only binding it
+    /// to a shader stage.
+    pub fn starts_from_layer_source(&self) -> bool {
+        matches!(self.input, EffectInput::LayerSource(_))
+            || self.pipeline.iter().any(|stage| match stage {
+                EffectStage::Unit(effect) | EffectStage::RenderTo { effect, .. } => {
+                    effect.starts_from_layer_source()
+                }
                 _ => false,
             })
     }
@@ -4111,6 +4184,7 @@ mod tests {
                 invalidate: EffectInvalidationPolicy::Always,
                 pipeline: Vec::new(),
                 alpha: EffectAlphaMode::Opaque,
+                optimize: Default::default(),
             },
         }))
         .with_style(DecorationStyle {
@@ -4219,6 +4293,7 @@ mod tests {
                 invalidate: EffectInvalidationPolicy::Always,
                 pipeline: Vec::new(),
                 alpha: EffectAlphaMode::Opaque,
+                optimize: Default::default(),
             },
         }))
         .with_style(DecorationStyle {
@@ -5494,6 +5569,7 @@ mod tests {
                 invalidate: EffectInvalidationPolicy::Always,
                 pipeline: Vec::new(),
                 alpha: EffectAlphaMode::Opaque,
+                optimize: Default::default(),
             },
             direction: LayoutDirection::Row,
         }))
@@ -5719,6 +5795,7 @@ mod tests {
                 },
             ],
             alpha: EffectAlphaMode::Opaque,
+            optimize: Default::default(),
         };
         assert!(backdrop.supports_framebuffer_backdrop());
 
@@ -5732,8 +5809,10 @@ mod tests {
                 invalidate: EffectInvalidationPolicy::Always,
                 pipeline: Vec::new(),
                 alpha: EffectAlphaMode::Opaque,
+                optimize: Default::default(),
             }))],
             alpha: EffectAlphaMode::Opaque,
+            optimize: Default::default(),
         };
         assert!(!xray.supports_framebuffer_backdrop());
 
@@ -5747,6 +5826,7 @@ mod tests {
                 alpha: 1.0,
             }],
             alpha: EffectAlphaMode::Opaque,
+            optimize: Default::default(),
         };
         assert!(!window_source.supports_framebuffer_backdrop());
 
@@ -5765,6 +5845,7 @@ mod tests {
                 )]),
             })],
             alpha: EffectAlphaMode::Opaque,
+            optimize: Default::default(),
         };
         assert!(layer_mask.uses_backdrop_input());
         assert!(layer_mask.uses_layer_source_input());
@@ -5785,6 +5866,7 @@ mod tests {
                 )]),
             })],
             alpha: EffectAlphaMode::Preserve,
+            optimize: Default::default(),
         };
         assert!(!popup_mask.supports_framebuffer_backdrop());
         assert!(popup_mask.supports_popup_framebuffer_backdrop());

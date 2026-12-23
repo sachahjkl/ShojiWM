@@ -5,13 +5,13 @@ use super::{
     BorderStyle, BoxNode, BoxShadow, ButtonNode, Color, CompiledEffect,
     DecorationInteractionHandlers, DecorationNode, DecorationNodeKind,
     DecorationStateChangeHandler, DecorationStyle, Edges, EffectAlphaMode, EffectInput,
-    EffectInvalidationPolicy, EffectOutsets, EffectRegion, EffectStage, ImageNode, JustifyContent,
-    LabelNode, LayoutDirection, NodeTransform, NoiseKind, NoiseStage, Overflow, PaintShader,
-    PointerEvents, PopupAlign, PopupCollision, PopupDismissHandlers, PopupHandlers, PopupLayer,
-    PopupMode, PopupNode, PopupPlacement, PositionOffsets, ResizeEdges, ShaderEffectNode,
-    ShaderModule, ShaderStage, ShaderUniformValue, StylePosition, TextShadow, WindowAction,
-    WindowBorderInteraction, WindowEffectConfig, WindowEffectSlot, WindowResizeHitArea,
-    WindowSourceInclude,
+    EffectInvalidationPolicy, EffectOptimize, EffectOutsets, EffectRegion, EffectStage, ImageNode,
+    JustifyContent, LabelNode, LayoutDirection, LowResolutionInput, NodeTransform, NoiseKind,
+    NoiseStage, Overflow, PaintShader, PointerEvents, PopupAlign, PopupCollision,
+    PopupDismissHandlers, PopupHandlers, PopupLayer, PopupMode, PopupNode, PopupPlacement,
+    PositionOffsets, ResizeEdges, ShaderEffectNode, ShaderModule, ShaderStage, ShaderUniformValue,
+    StylePosition, TextShadow, WindowAction, WindowBorderInteraction, WindowEffectConfig,
+    WindowEffectSlot, WindowResizeHitArea, WindowSourceInclude,
 };
 
 // boxing left as a follow-up (touches all deserialization/match sites)
@@ -192,11 +192,12 @@ pub enum WireShaderUniformArrayElement {
     Vec(Vec<f32>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WireDualKawaseBlurStageFields {
     pub radius: Option<i32>,
     pub passes: Option<i32>,
+    pub scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -225,6 +226,24 @@ pub struct WireCompiledEffect {
     /// See `EffectAlphaMode` for the semantics.
     #[serde(default)]
     pub alpha: Option<String>,
+    #[serde(default)]
+    pub optimize: Option<WireEffectOptimize>,
+}
+
+/// See `EffectOptimize`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireEffectOptimize {
+    #[serde(default)]
+    pub low_resolution_input: Option<WireLowResolutionInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum WireLowResolutionInput {
+    Allowed(bool),
+    /// "auto"
+    Mode(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -720,6 +739,7 @@ fn decode_compiled_effect(
                 stages.push(EffectStage::DualKawaseBlur(BackdropBlur {
                     radius: stage.radius.unwrap_or(8).max(0),
                     passes: stage.passes.unwrap_or(2).clamp(0, 8),
+                    scale: BackdropBlur::clamp_scale(stage.scale.unwrap_or(1.0)),
                 }));
             }
             WireEffectStage::Noise(stage) => {
@@ -831,12 +851,22 @@ fn decode_compiled_effect(
         Some(_) => return Err(DecorationBridgeError::InvalidShaderDescriptor),
     };
 
+    let low_resolution_input = match value.optimize.unwrap_or_default().low_resolution_input {
+        None => LowResolutionInput::Auto,
+        Some(WireLowResolutionInput::Allowed(allowed)) => allowed.into(),
+        Some(WireLowResolutionInput::Mode(mode)) if mode == "auto" => LowResolutionInput::Auto,
+        Some(_) => return Err(DecorationBridgeError::InvalidShaderDescriptor),
+    };
+
     let effect = CompiledEffect {
         input,
         capture_padding: value.capture_padding.max(0),
         invalidate,
         pipeline: stages,
         alpha,
+        optimize: EffectOptimize {
+            low_resolution_input,
+        },
     };
     validate_effect_state_descriptors(&effect)?;
     validate_conditional_render_to_names(&effect)?;
@@ -1928,6 +1958,72 @@ mod tests {
                 fit: crate::ssd::ImageFit::Cover,
             }) if src == "/tmp/icon.svg"
         ));
+    }
+
+    #[test]
+    fn decode_blur_scale() {
+        let decode = |blur: &str, rest: &str| {
+            let wire: WireCompiledEffect = serde_json::from_str(&format!(
+                r#"{{
+                    "kind": "compiled-effect",
+                    "input": {{ "kind": "backdrop-source" }},
+                    "pipeline": [{{ "kind": "dual-kawase-blur"{blur} }}{rest}]
+                }}"#
+            ))
+            .expect("should deserialize");
+            CompiledEffect::try_from(wire).expect("should decode")
+        };
+        let scale = |blur: &str| decode(blur, "").blur_stage().unwrap().scale;
+        assert_eq!(scale(""), 1.0);
+        assert_eq!(scale(r#", "scale": 0.5"#), 0.5);
+        assert_eq!(scale(r#", "scale": 0"#), 0.1);
+        assert_eq!(scale(r#", "scale": 4"#), 1.0);
+
+        // The backdrop is captured small only while nothing else reads it.
+        let half = r#", "scale": 0.5"#;
+        let reduced = |blur: &str, rest: &str| decode(blur, rest).reduced_backdrop_scale();
+        assert_eq!(reduced(half, ""), Some(0.5));
+        assert_eq!(reduced(half, r#", { "kind": "noise" }"#), Some(0.5));
+        assert_eq!(
+            reduced(
+                half,
+                r#", { "kind": "blend", "input": { "kind": "backdrop-source" } }"#
+            ),
+            None
+        );
+        assert_eq!(reduced("", ""), None);
+        assert_eq!(reduced(r#", "scale": 0.5, "passes": 0"#, ""), None);
+    }
+
+    #[test]
+    fn decode_low_resolution_input() {
+        let decode = |optimize: &str| {
+            let wire: WireCompiledEffect = serde_json::from_str(&format!(
+                r#"{{ "kind": "compiled-effect", "pipeline": [{{ "kind": "noise" }}]{optimize} }}"#
+            ))
+            .expect("effect should deserialize");
+            CompiledEffect::try_from(wire).map(|effect| effect.optimize.low_resolution_input)
+        };
+        for (optimize, expected) in [
+            ("", LowResolutionInput::Auto),
+            (r#", "optimize": null"#, LowResolutionInput::Auto),
+            (r#", "optimize": {}"#, LowResolutionInput::Auto),
+            (
+                r#", "optimize": { "lowResolutionInput": "auto" }"#,
+                LowResolutionInput::Auto,
+            ),
+            (
+                r#", "optimize": { "lowResolutionInput": true }"#,
+                LowResolutionInput::Always,
+            ),
+            (
+                r#", "optimize": { "lowResolutionInput": false }"#,
+                LowResolutionInput::Never,
+            ),
+        ] {
+            assert_eq!(decode(optimize).unwrap(), expected, "{optimize}");
+        }
+        assert!(decode(r#", "optimize": { "lowResolutionInput": "always" }"#).is_err());
     }
 
     #[test]

@@ -108,8 +108,65 @@ export interface TextureViewProps extends CompositionRect {
   opacity?: MaybeSignal<number>;
 }
 
+/** A border of a `<Solid>`. / `<Solid>` の枠線。 */
+export interface SolidBorder {
+  /** Width in logical pixels, drawn inside the rect. / 太さ（論理ピクセル、矩形の内側）。 */
+  px: number;
+  color: CompositionColor;
+}
+
+/** A shadow of a `<Solid>`, like CSS `box-shadow`. / `<Solid>` の影（CSS の `box-shadow` と同じ）。 */
+export interface SolidShadow {
+  x?: number;
+  y?: number;
+  blur?: number;
+  spread?: number;
+  color: CompositionColor;
+}
+
 export interface SolidProps extends CompositionRect {
   color: MaybeSignal<CompositionColor>;
+  /** Rounded corners in logical pixels. / 角の丸み（論理ピクセル）。 */
+  borderRadius?: MaybeSignal<number>;
+  /**
+   * A border inside the rect. With a transparent `color` only the ring shows.
+   * 矩形の内側の枠線。`color` を透明にすると枠だけになります。
+   */
+  border?: MaybeSignal<SolidBorder | undefined>;
+  /**
+   * Shadows around the rect, never under it; the first is on top.
+   * 矩形の周りの影（矩形の下には描かれません）。先頭が一番上です。
+   */
+  boxShadow?: MaybeSignal<SolidShadow | readonly SolidShadow[] | undefined>;
+}
+
+/**
+ * Shortcuts the compositor may take when it draws a `<Scene3D>`.
+ *
+ * `<Scene3D>` を描くときに、コンポジターが使ってよい近道です。
+ */
+export interface Scene3DOptimizeOptions {
+  /**
+   * Whether the opaque parts of planes are drawn front to back, so parts hidden behind other
+   * planes are skipped instead of drawn over. Saves the most where large planes overlap.
+   * Translucent parts are always blended back to front.
+   *
+   * - `"auto"` (default): as far as the result stays the same. Scenes whose planes cross or lie
+   *   on each other skip a little less.
+   * - `true`: skips as much as possible in any scene. Where a translucent part lies exactly on
+   *   another plane, it may disappear.
+   * - `false`: draws everything back to front.
+   *
+   * 板の不透明な部分を手前から順に描き、ほかの板に隠れる部分の描画を省いてよいかどうかです。
+   * 大きな板が重なる場面ほど効果があります。半透明の部分は常に奥から順に重ねます。
+   *
+   * - `"auto"`（デフォルト）: 結果が変わらない範囲で使います。板どうしが交差したり、同じ平面で
+   *   重なったりするシーンでは、省ける量が少し減ります。
+   * - `true`: どのシーンでも最大限に省きます。半透明の部分がほかの板とちょうど同じ平面にあると、
+   *   そこが消えることがあります。
+   * - `false`: 使いません。すべて奥から順に描きます。
+   */
+  frontToBack?: boolean | "auto";
 }
 
 export interface Scene3DProps extends CompositionRect {
@@ -118,6 +175,8 @@ export interface Scene3DProps extends CompositionRect {
   clearColor?: MaybeSignal<CompositionColor>;
   /** Multisampled edges (default true). / エッジのアンチエイリアス（既定 true）。 */
   antialias?: MaybeSignal<boolean>;
+  /** See {@link Scene3DOptimizeOptions}. */
+  optimize?: MaybeSignal<Scene3DOptimizeOptions>;
 
   children?: CompositionRenderable | CompositionRenderable[];
 }
@@ -189,7 +248,7 @@ export const Windows = intrinsic<WindowsProps>("Windows");
 export const LayerPopups = intrinsic<Record<string, never>>("LayerPopups");
 /** A texture drawn flat. / テクスチャを平面で描く。 */
 export const TextureView = intrinsic<TextureViewProps>("TextureView");
-/** A solid color fill. / 単色の塗り。 */
+/** A solid color fill, with corners, a border and shadows. / 単色の塗り（角丸・枠線・影も可）。 */
 export const Solid = intrinsic<SolidProps>("Solid");
 /**
  * A 3D scene of `<Plane>`s, rendered with depth and drawn as one layer of
@@ -477,7 +536,7 @@ export type WireCompositionNode =
   | { kind: "layer-popups" }
   | { kind: "windows"; windows?: string[]; offsetX?: number; offsetY?: number }
   | { kind: "texture-view"; texture: number; rect?: WireRect; opacity: number }
-  | { kind: "solid"; rect?: WireRect; color: number[] }
+  | { kind: "solid"; rect?: WireRect; color: number[]; style?: WireSolidStyle }
   | {
       kind: "scene3d";
       rect?: WireRect;
@@ -485,8 +544,15 @@ export type WireCompositionNode =
       view: number[];
       clearColor: number[];
       antialias: boolean;
+      optimize?: Scene3DOptimizeOptions;
       objects: WirePlane[];
     };
+
+interface WireSolidStyle {
+  borderRadius: number;
+  border?: { px: number; color: number[] };
+  boxShadow: { x: number; y: number; blur: number; spread: number; color: number[] }[];
+}
 
 interface WirePlane {
   kind: "plane";
@@ -556,6 +622,41 @@ function matrix(value: unknown, name: string): number[] {
     throw new TypeError(`${name} must be a 4x4 matrix of 16 finite numbers`);
   }
   return [...values];
+}
+
+function sceneOptimize(
+  value: Scene3DOptimizeOptions | undefined,
+): { optimize?: Scene3DOptimizeOptions } {
+  const frontToBack = value?.frontToBack;
+  if (frontToBack === undefined) return {};
+  if (typeof frontToBack !== "boolean" && frontToBack !== "auto") {
+    throw new TypeError('optimize.frontToBack must be true, false or "auto"');
+  }
+  return { optimize: { frontToBack } };
+}
+
+function solidStyle(props: Record<string, unknown>): { style?: WireSolidStyle } {
+  const borderRadius = props.borderRadius === undefined ? 0 : finite(props.borderRadius, "borderRadius");
+  const border = read(props.border as MaybeSignal<SolidBorder | undefined>);
+  const shadow = read(props.boxShadow as MaybeSignal<SolidShadow | readonly SolidShadow[] | undefined>);
+  const shadows = (shadow === undefined ? [] : Array.isArray(shadow) ? shadow : [shadow]) as SolidShadow[];
+  if (borderRadius === 0 && border === undefined && shadows.length === 0) return {};
+  const length = (value: number, name: string) => Math.max(0, finite(value, name));
+  return {
+    style: {
+      borderRadius: Math.max(0, borderRadius),
+      ...(border === undefined
+        ? {}
+        : { border: { px: length(border.px, "border.px"), color: parseColor(border.color) } }),
+      boxShadow: shadows.map(({ x = 0, y = 0, blur = 0, spread = 0, color }) => ({
+        x: finite(x, "boxShadow.x"),
+        y: finite(y, "boxShadow.y"),
+        blur: length(blur, "boxShadow.blur"),
+        spread: finite(spread, "boxShadow.spread"),
+        color: parseColor(color),
+      })),
+    },
+  };
 }
 
 function rect(props: Record<string, unknown>): WireRect | undefined {
@@ -675,6 +776,7 @@ export function serializeOutputComposition(
             kind: "solid",
             ...(rect(props) ? { rect: rect(props) } : {}),
             color: parseColor(read(props.color as MaybeSignal<CompositionColor>)),
+            ...solidStyle(props),
           });
           break;
         case "Scene3D": {
@@ -689,6 +791,7 @@ export function serializeOutputComposition(
             view: matrix(camera.view, "camera.view"),
             clearColor: clear === undefined ? [0, 0, 0, 0] : parseColor(clear),
             antialias: read(props.antialias as MaybeSignal<boolean> | undefined) ?? true,
+            ...sceneOptimize(read(props.optimize as MaybeSignal<Scene3DOptimizeOptions> | undefined)),
             objects,
           });
           break;

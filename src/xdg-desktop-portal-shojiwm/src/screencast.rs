@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
+use crate::compositor_picker::{self, PickPurpose};
 use crate::picker::{PickResult, PickerHandle};
 use crate::pipewire_stream::{self, StreamHandle, StreamSpec};
 use crate::sources::{
@@ -90,6 +91,17 @@ impl Inner {
         session.selection = Some(selection);
         true
     }
+}
+
+/// The time between two refreshes. `framerate` is the rate rounded to whole
+/// Hz, for an output that does not tell its own.
+fn refresh_interval(refresh_mhz: i32, framerate: u32) -> std::time::Duration {
+    let hz = if refresh_mhz > 0 {
+        f64::from(refresh_mhz) / 1000.0
+    } else {
+        f64::from(framerate.max(1))
+    };
+    std::time::Duration::from_secs_f64(1.0 / hz)
 }
 
 pub struct ScreenCast {
@@ -391,7 +403,12 @@ impl ScreenCast {
         // discovery + first thumbnails, then keeps refreshing each source in
         // round-robin until the returned handle is dropped.
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
-        let thumbnail_tx = self.inner.thumbnail_tx.clone();
+        let thumbnail_tx = self
+            .inner
+            .picker
+            .shows_thumbnails()
+            .await
+            .then(|| self.inner.thumbnail_tx.clone());
         let stream_guard =
             sources::start_thumbnail_stream(session_key.clone(), requested, init_tx, thumbnail_tx);
         let picker_cancelled = cancelled.clone();
@@ -409,6 +426,7 @@ impl ScreenCast {
                 .inner
                 .picker
                 .pick(
+                    PickPurpose::Screencast,
                     session_key.clone(),
                     &app_id,
                     sources,
@@ -468,6 +486,7 @@ impl ScreenCast {
             .unwrap_or((None, true, 0));
         tracing::info!(%handle, %session_handle, %app_id, %parent_window, ?selection, "Start");
 
+        let max_fps = compositor_picker::screencast_max_fps().await;
         match selection {
             Some(Selection::Output(out)) => {
                 let framerate = {
@@ -490,6 +509,8 @@ impl ScreenCast {
                         width: out.width.max(1) as u32,
                         height: out.height.max(1) as u32,
                         framerate,
+                        refresh: refresh_interval(out.refresh_mhz, framerate),
+                        max_fps,
                         cursor_visible,
                     };
                     let stream_result =
@@ -511,6 +532,7 @@ impl ScreenCast {
                             name: out.name.clone(),
                         },
                         framerate,
+                        max_fps,
                         cursor_visible,
                     };
                     let stream_result =
@@ -579,6 +601,7 @@ impl ScreenCast {
                         identifier: top.identifier.clone(),
                     },
                     framerate: 60,
+                    max_fps,
                     cursor_visible,
                 };
                 let spec_for_task = spec.clone();

@@ -17,6 +17,7 @@ use crate::embedded_runtime::{
     NativeInteractionResponse, NativeSchedulerRequest, NativeSchedulerResponse,
 };
 use shojiwm_lib::runtime_api::{HostMessage, RuntimeConfigDelta, RuntimeHost};
+use shojiwm_lib::source_pick::SourcePickRequestSnapshot;
 use shojiwm_lib::ssd::window_model::{
     GestureSwipeEventSnapshot, GestureSwipePhaseSnapshot, ManagedWindowState,
     PointerMoveEventSnapshot, WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot,
@@ -61,6 +62,19 @@ fn managed_rect_debug_enabled() -> bool {
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
+/// Source pick traffic queued for the next scheduler tick.
+#[derive(Debug, Default)]
+struct PendingSourcePicks {
+    requests: Vec<SourcePickRequestSnapshot>,
+    cancelled: Vec<u64>,
+}
+
+impl PendingSourcePicks {
+    fn is_empty(&self) -> bool {
+        self.requests.is_empty() && self.cancelled.is_empty()
+    }
+}
+
 pub struct EmbeddedDecorationEvaluator {
     script_path: PathBuf,
     config_path: PathBuf,
@@ -75,6 +89,8 @@ pub struct EmbeddedDecorationEvaluator {
     /// A resume the config has not heard of yet; resumes between two ticks
     /// come as one.
     pending_resume: Arc<Mutex<Option<ResumeSnapshot>>>,
+    /// Source picks and withdrawn picks the config has not heard of yet.
+    pending_source_picks: Arc<Mutex<PendingSourcePicks>>,
     keyboard_focus: Arc<Mutex<Option<KeyboardFocusSnapshot>>>,
     runtime_state_generation: Arc<AtomicU64>,
     pointer_move_async: Arc<PointerMoveAsyncDispatcher>,
@@ -927,6 +943,7 @@ impl EmbeddedDecorationEvaluator {
             power_state: Arc::new(Mutex::new(None)),
             gpu_state: Arc::new(Mutex::new(None)),
             pending_resume: Arc::new(Mutex::new(None)),
+            pending_source_picks: Arc::new(Mutex::new(PendingSourcePicks::default())),
             keyboard_focus: Arc::new(Mutex::new(None)),
             runtime_state_generation: Arc::new(AtomicU64::new(1)),
             pointer_move_async: Arc::new(PointerMoveAsyncDispatcher::default()),
@@ -947,6 +964,7 @@ impl EmbeddedDecorationEvaluator {
             power_state: Arc::new(Mutex::new(None)),
             gpu_state: Arc::new(Mutex::new(None)),
             pending_resume: Arc::new(Mutex::new(None)),
+            pending_source_picks: Arc::new(Mutex::new(PendingSourcePicks::default())),
             keyboard_focus: Arc::new(Mutex::new(None)),
             runtime_state_generation: Arc::new(AtomicU64::new(1)),
             pointer_move_async: Arc::new(PointerMoveAsyncDispatcher::default()),
@@ -1099,6 +1117,26 @@ impl EmbeddedDecorationEvaluator {
             .map_or(RenderGpuChoice::Auto, RenderGpuChoice::Gpu))
     }
 
+    /// A screen-sharing source pick for `COMPOSITOR.portal.onSourcePick`,
+    /// delivered with the next scheduler tick.
+    pub fn push_source_pick(&self, request: SourcePickRequestSnapshot) {
+        if let Ok(mut pending) = self.pending_source_picks.lock() {
+            pending.requests.push(request);
+        }
+    }
+
+    /// Pick `id` was withdrawn. One the config has not been sent yet is
+    /// simply dropped.
+    pub fn push_source_pick_cancelled(&self, id: u64) {
+        if let Ok(mut pending) = self.pending_source_picks.lock() {
+            let queued = pending.requests.len();
+            pending.requests.retain(|request| request.id != id);
+            if pending.requests.len() == queued {
+                pending.cancelled.push(id);
+            }
+        }
+    }
+
     pub fn push_resume(&self, resume: ResumeSnapshot) {
         if let Ok(mut pending) = self.pending_resume.lock() {
             *pending = Some(resume);
@@ -1127,6 +1165,10 @@ impl EmbeddedDecorationEvaluator {
     /// two threads and four fds — on every reload the pointer had armed.
     pub fn fresh_like(&self) -> Self {
         self.reset_runtime_for_reload();
+        // The compositor hands the old config's picks back to the portal.
+        if let Ok(mut pending) = self.pending_source_picks.lock() {
+            *pending = PendingSourcePicks::default();
+        }
         // The reloaded config did not see the lid move: what it gets is where
         // the lid is.
         if let Ok(mut lid) = self.lid_switch.lock()
@@ -1722,6 +1764,37 @@ impl EmbeddedDecorationEvaluator {
         Ok(interaction_invocation_from_response(&self.host, response))
     }
 
+    pub fn gesture_pinch(
+        &self,
+        event: &shojiwm_lib::ssd::GesturePinchEventSnapshot,
+        now_ms: u64,
+    ) -> Result<DecorationPointerMoveAsyncInvocation, DecorationEvaluationError> {
+        let mut runtime_guard = self.runtime.lock().map_err(|_| {
+            DecorationEvaluationError::RuntimeProtocol("runtime mutex poisoned".into())
+        })?;
+        let runtime = self.ensure_runtime(&mut runtime_guard)?;
+        let request_id = runtime.next_request_id;
+        runtime.next_request_id += 1;
+        let (display_state, input_state, runtime_state_generation) =
+            self.interaction_state_payload(runtime.last_sent_runtime_state_generation);
+
+        runtime.write_interaction_request(NativeInteractionRequest::GesturePinch {
+            request_id,
+            event: event.clone(),
+            now_ms,
+            display_state,
+            input_state,
+        })?;
+        runtime.last_sent_runtime_state_generation = runtime_state_generation;
+        let response = if let Some(response) = runtime.read_interaction_response()? {
+            response
+        } else {
+            return Err(runtime_failed_error(runtime));
+        };
+        validate_interaction_response(&response, request_id, "gesturePinch")?;
+        Ok(interaction_invocation_from_response(&self.host, response))
+    }
+
     pub fn pointer_region(
         &self,
         event: &shojiwm_lib::runtime_pointer_region::PointerRegionEventSnapshot,
@@ -2034,6 +2107,7 @@ impl Clone for EmbeddedDecorationEvaluator {
             power_state: Arc::clone(&self.power_state),
             gpu_state: Arc::clone(&self.gpu_state),
             pending_resume: Arc::clone(&self.pending_resume),
+            pending_source_picks: Arc::clone(&self.pending_source_picks),
             keyboard_focus: Arc::clone(&self.keyboard_focus),
             runtime_state_generation: Arc::clone(&self.runtime_state_generation),
             pointer_move_async: Arc::clone(&self.pointer_move_async),
@@ -3069,6 +3143,11 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             .lock()
             .map(|mut pending| pending.take())
             .unwrap_or_default();
+        let source_picks = self
+            .pending_source_picks
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
         let layout_changed = runtime.last_sent_keyboard_layout != keyboard_layout;
         let lid_changed = runtime.last_sent_lid_switch != lid_switch;
         let power_changed = runtime.last_sent_power_state != power_state;
@@ -3086,6 +3165,7 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             && !gpus_changed
             && !focus_changed
             && resume.is_none()
+            && source_picks.is_empty()
         {
             runtime.write_scheduler_fast_request(
                 request_id,
@@ -3130,6 +3210,8 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
                     None
                 },
                 resume,
+                source_picks: source_picks.requests,
+                source_pick_cancellations: source_picks.cancelled,
                 keyboard_focus: if focus_changed {
                     keyboard_focus.clone()
                 } else {
@@ -4789,6 +4871,9 @@ COMPOSITOR.event.onPointerMove(() => {});
 COMPOSITOR.event.onPointerMoveAsync(() => {});
 COMPOSITOR.event.onGestureSwipe(() => {});
 COMPOSITOR.event.onGestureSwipeAsync(() => {});
+COMPOSITOR.event.onGesturePinch((event) => {
+  if (event.scale !== 1.5) throw new Error("scale");
+});
 COMPOSITOR.event.onWindowMove(() => {});
 COMPOSITOR.event.onWindowResize(() => {});
 "#,
@@ -4812,6 +4897,7 @@ COMPOSITOR.event.onWindowResize(() => {});
         assert!(event_config.pointer_move_async);
         assert!(event_config.gesture_swipe);
         assert!(event_config.gesture_swipe_async);
+        assert!(event_config.gesture_pinch);
 
         let pointer = PointerMoveEventSnapshot {
             position: PointerMovePointSnapshot { x: 10.0, y: 20.0 },
@@ -4838,6 +4924,24 @@ COMPOSITOR.event.onWindowResize(() => {});
                 .expect("native async pointer event should complete")
                 .expect("runtime should be available")
                 .0
+                .invoked
+        );
+
+        let pinch = shojiwm_lib::ssd::GesturePinchEventSnapshot {
+            phase: GestureSwipePhaseSnapshot::Update,
+            fingers: 2,
+            scale: 1.5,
+            rotation: 0.0,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            position: Some(pointer.position),
+            output_name: None,
+            timestamp: 2,
+        };
+        assert!(
+            evaluator
+                .gesture_pinch(&pinch, 2)
+                .expect("native pinch event should complete")
                 .invoked
         );
 
@@ -7537,6 +7641,149 @@ COMPOSITOR.event.onDisable((event) => {
     }
 
     #[test]
+    fn embedded_runtime_answers_source_picks() {
+        use shojiwm_lib::source_pick::{
+            ScreencastMaxFps, SourcePickAnswer, SourcePickKind, SourcePickOutputSnapshot,
+            SourcePickRequestSnapshot, SourcePickWindowSnapshot,
+        };
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-source-pick-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).unwrap();
+        let config_path = test_dir.join("config.tsx");
+        // Touched by a picker pipeline that outlives its withdrawal.
+        let marker = test_dir.join("survivor");
+        std::fs::write(
+            &config_path,
+            r#"
+import { COMPOSITOR, Label } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Label text="source pick test" />;
+COMPOSITOR.portal.screencast = { maxFps: "max" };
+const slow = `(sleep 0.5; touch '__MARKER__') | cat`;
+// A picker program: answers from the request it read on stdin.
+const picker = `read -r request; case "$request" in *'"app_id":"pick"'*'"id":"w-1"'*) echo w-1;; *) exit 3;; esac`;
+COMPOSITOR.portal.onSourcePick(async (request, context) => {
+  switch (request.appId) {
+    case "direct": return request.windows[0].id;
+    case "none": return null;
+    case "leave": return undefined;
+    case "throw": throw new Error("no");
+    case "wait":
+      await new Promise((resolve) => context.signal.onAbort(resolve));
+      return "too-late";
+    case "slow": return COMPOSITOR.portal.runPicker(slow, request, context);
+    default: return COMPOSITOR.portal.runPicker(picker, request, context);
+  }
+});
+"#
+            .replace("__MARKER__", &marker.to_string_lossy()),
+        )
+        .unwrap();
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        evaluator.lifecycle_enable("initial", None).unwrap();
+        evaluator.forward_published_state();
+
+        let request = |id: u64, app_id: &str| SourcePickRequestSnapshot {
+            id,
+            kind: SourcePickKind::Screencast,
+            app_id: app_id.into(),
+            prefer_windows: false,
+            outputs: vec![SourcePickOutputSnapshot {
+                name: "DP-1".into(),
+                description: "Screen".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60000,
+            }],
+            windows: vec![SourcePickWindowSnapshot {
+                id: "w-1".into(),
+                title: "Notes".into(),
+                app_id: "foot".into(),
+                toplevel_identifier: "ext-1".into(),
+            }],
+        };
+        for (id, app_id) in [
+            (1, "direct"),
+            (2, "none"),
+            (3, "leave"),
+            (4, "pick"),
+            (5, "wait"),
+            (6, "throw"),
+            (7, "slow"),
+        ] {
+            evaluator.push_source_pick(request(id, app_id));
+        }
+        evaluator.scheduler_tick(1.0, None, &[]).unwrap();
+
+        let mut source_pick_filter = None;
+        let mut results = std::collections::BTreeMap::new();
+        let collect = |results: &mut std::collections::BTreeMap<u64, SourcePickAnswer>,
+                       filter: &mut Option<bool>| {
+            for message in std::iter::from_fn(|| evaluator.host.pop()) {
+                match message {
+                    HostMessage::SourcePickResult { id, answer } => {
+                        assert!(
+                            results.insert(id, answer).is_none(),
+                            "pick {id} answered twice"
+                        );
+                    }
+                    HostMessage::EventFilter(update) => {
+                        assert_eq!(update.screencast_max_fps, ScreencastMaxFps::Max);
+                        *filter = Some(update.source_pick);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while results.len() < 5 && std::time::Instant::now() < deadline {
+            collect(&mut results, &mut source_pick_filter);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            source_pick_filter,
+            Some(true),
+            "the handler must ask for picks"
+        );
+        assert_eq!(
+            results,
+            std::collections::BTreeMap::from([
+                (1, SourcePickAnswer::Source("w-1".into())),
+                (2, SourcePickAnswer::Cancelled),
+                (3, SourcePickAnswer::Unhandled),
+                (4, SourcePickAnswer::Source("w-1".into())),
+                (6, SourcePickAnswer::Unhandled),
+            ])
+        );
+
+        // Withdrawn: the handler hears of it, its late answer goes nowhere, and
+        // a picker it ran is killed with everything it started.
+        evaluator.push_source_pick_cancelled(5);
+        evaluator.push_source_pick_cancelled(7);
+        evaluator.scheduler_tick(2.0, None, &[]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        collect(&mut results, &mut source_pick_filter);
+        assert!(!results.contains_key(&5), "a withdrawn pick was answered");
+        assert!(!results.contains_key(&7), "a withdrawn pick was answered");
+        assert!(
+            !marker.exists(),
+            "the withdrawn picker's pipeline kept running"
+        );
+
+        drop(evaluator);
+        std::fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
     fn embedded_runtime_ipc_names_clients_and_reports_disconnects() {
         let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -9512,6 +9759,7 @@ COMPOSITOR.event.onPointerMoveAsync(() => {});
                 EffectStage::DualKawaseBlur(BackdropBlur {
                     radius: 4,
                     passes: 2,
+                    scale: 1.0,
                 }),
                 EffectStage::Shader(ShaderStage {
                     shader: ShaderModule {
@@ -9525,6 +9773,7 @@ COMPOSITOR.event.onPointerMoveAsync(() => {});
                 }),
             ],
             alpha: EffectAlphaMode::Preserve,
+            optimize: Default::default(),
         };
         let effects = WindowEffectConfig {
             behind: Some(WindowEffectSlot {
@@ -9546,6 +9795,7 @@ COMPOSITOR.event.onPointerMoveAsync(() => {});
             invalidate: EffectInvalidationPolicy::Always,
             pipeline: Vec::new(),
             alpha: EffectAlphaMode::Preserve,
+            optimize: Default::default(),
         };
         let slot = |input, region| {
             Some(WindowEffectSlot {

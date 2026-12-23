@@ -20,10 +20,10 @@ use std::collections::BTreeMap;
 
 use shojiwm_lib::ssd::{
     BackdropBlur, BlendMode, CompiledEffect, EffectAlphaMode, EffectDependency, EffectInput,
-    EffectInvalidationPolicy, EffectOutsets, EffectRegion, EffectStage, EffectStateResizePolicy,
-    EffectStateTexture, EffectStateTextureFormat, NoiseKind, NoiseStage, ShaderModule,
-    ShaderStage as CompiledShaderStage, ShaderUniformValue, WindowEffectConfig, WindowEffectSlot,
-    WindowSourceInclude,
+    EffectInvalidationPolicy, EffectOptimize, EffectOutsets, EffectRegion, EffectStage,
+    EffectStateResizePolicy, EffectStateTexture, EffectStateTextureFormat, LowResolutionInput,
+    NoiseKind, NoiseStage, ShaderModule, ShaderStage as CompiledShaderStage, ShaderUniformValue,
+    WindowEffectConfig, WindowEffectSlot, WindowSourceInclude,
 };
 
 use crate::{
@@ -397,9 +397,16 @@ impl From<ShaderStage> for Stage {
 }
 
 pub fn dual_kawase_blur(radius: i32, passes: i32) -> Stage {
+    dual_kawase_blur_scaled(radius, passes, 1.0)
+}
+
+/// [`dual_kawase_blur`] processed at `scale` times the resolution (`0.1..=1.0`). The width of
+/// the blur does not depend on it: `0.5` looks nearly the same for much less GPU time.
+pub fn dual_kawase_blur_scaled(radius: i32, passes: i32, scale: f32) -> Stage {
     Stage::Blur(BackdropBlur {
         radius: radius.max(0),
         passes: passes.clamp(0, 8),
+        scale: BackdropBlur::clamp_scale(scale),
     })
 }
 
@@ -465,6 +472,7 @@ pub struct Effect {
     invalidate: Invalidate,
     pipeline: Vec<Stage>,
     alpha: EffectAlphaMode,
+    optimize: EffectOptimize,
 }
 
 impl Effect {
@@ -475,6 +483,7 @@ impl Effect {
             invalidate: Invalidate::on_source_damage_box(0),
             pipeline: Vec::new(),
             alpha: EffectAlphaMode::Opaque,
+            optimize: EffectOptimize::default(),
         }
     }
 
@@ -491,6 +500,14 @@ impl Effect {
     /// Keep the pipeline's alpha (`alpha: "preserve"`); default is opaque.
     pub fn preserve_alpha(mut self) -> Self {
         self.alpha = EffectAlphaMode::Preserve;
+        self
+    }
+
+    /// Whether a shader stage right after a blur with a reduced `scale` may get the blur's
+    /// small texture as `tex` (`optimize: { lowResolutionInput }`): `true`, `false` or the
+    /// default [`LowResolutionInput::Auto`], where the result is the same apart from rounding.
+    pub fn low_resolution_input(mut self, mode: impl Into<LowResolutionInput>) -> Self {
+        self.optimize.low_resolution_input = mode.into();
         self
     }
 
@@ -547,6 +564,7 @@ impl Effect {
                 .map(|(index, stage)| stage.compile(read, index))
                 .collect(),
             alpha: self.alpha,
+            optimize: self.optimize,
         }
     }
 
@@ -752,11 +770,18 @@ mod tests {
         assert!(effect.has_reactive_uniforms());
         let compiled = effect.compile();
         assert_eq!(compiled.capture_padding, 24);
+        let mode = |effect: Effect| effect.compile().optimize.low_resolution_input;
+        assert_eq!(mode(effect.clone()), LowResolutionInput::Auto);
+        let forced = effect.clone().low_resolution_input(true);
+        assert_eq!(mode(forced.clone()), LowResolutionInput::Always);
+        let automatic = forced.low_resolution_input(LowResolutionInput::Auto);
+        assert_eq!(mode(automatic), LowResolutionInput::Auto);
         assert_eq!(
             compiled.blur_stage(),
             Some(BackdropBlur {
                 radius: 4,
-                passes: 2
+                passes: 2,
+                scale: 1.0
             })
         );
         let shader = compiled.last_shader_stage().unwrap();

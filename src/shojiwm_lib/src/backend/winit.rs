@@ -1125,7 +1125,7 @@ pub fn init_winit(
                             .collect();
                         let mut extra_damage = state.pending_decoration_damage.clone();
                         if state.take_full_damage(&output.name()) {
-                            extra_damage.push(crate::ssd::LogicalRect::new(
+                            extra_damage.add(crate::ssd::LogicalRect::new(
                                 output_geo.loc.x,
                                 output_geo.loc.y,
                                 output_geo.size.w,
@@ -1244,7 +1244,7 @@ pub fn init_winit(
 
                         let mut content_elements: Vec<WinitRenderElements> = Vec::new();
                         content_elements.extend(
-                            damage::elements_for_output(&extra_damage, output_geo)
+                            damage::elements_for_output(extra_damage.rects(), output_geo)
                                 .into_iter()
                                 .map(WinitRenderElements::Damage),
                         );
@@ -1674,6 +1674,7 @@ smithay::render_elements! {
     RelocatedText=RelocateRenderElement<crate::backend::text::DecorationTextureElements>,
     TransformedText=RelocateRenderElement<RescaleRenderElement<RelocateRenderElement<crate::backend::text::DecorationTextureElements>>>,
     Snapshot=TextureRenderElement<GlesTexture>,
+    Composited=crate::backend::exact_texture::ExactTextureElement,
     TransformedSnapshot=RelocateRenderElement<RescaleRenderElement<TextureRenderElement<GlesTexture>>>,
     Damage=crate::backend::damage::DamageOnlyElement,
     Blink=SolidColorRenderElement,
@@ -2988,11 +2989,14 @@ fn backdrop_items_capture_scene(
             }
             BackdropItem::Composited(composited) => {
                 scene.push(
-                    match composited.capture_element(renderer, capture_origin_physical, scale) {
+                    match composited.capture_element(renderer, capture_origin_physical) {
                         CompositedElement::Texture(element) => {
-                            WinitRenderElements::Snapshot(element)
+                            WinitRenderElements::Composited(element)
                         }
                         CompositedElement::Solid(element) => WinitRenderElements::Blink(element),
+                        CompositedElement::Paint(element) => WinitRenderElements::Decoration(
+                            crate::backend::decoration::DecorationSceneElements::Paint(element),
+                        ),
                     },
                 );
             }
@@ -4200,13 +4204,24 @@ fn custom_background_framebuffer_effect_elements_for_layer(
             hasher.finish()
         };
         if effect_state.cached_layer_source(signature).is_none() {
-            match capture_scene_texture_for_effect(
+            let uncopied = window_render::layer_surface_texture_as_captured(
                 renderer,
-                "winit-layer-behind-source",
-                layer_source_geo,
+                output,
+                layer_surface,
                 scale,
+                &slot.effect,
                 &scene,
-            ) {
+                layer_source_geo.size,
+            );
+            match uncopied.or_else(|| {
+                capture_scene_texture_for_effect(
+                    renderer,
+                    "winit-layer-behind-source",
+                    layer_source_geo,
+                    scale,
+                    &scene,
+                )
+            }) {
                 Some(texture) => effect_state.set_layer_source(signature, texture),
                 None => return Vec::new(),
             }
@@ -5098,7 +5113,7 @@ struct WinitScene<'a> {
     fullscreen_window: Option<&'a smithay::desktop::Window>,
     /// See `TtyScene::fullscreen_above_top`.
     fullscreen_above_top: bool,
-    extra_damage: &'a mut Vec<crate::ssd::LogicalRect>,
+    extra_damage: &'a mut crate::backend::damage::PendingDamage,
     /// Windows a plan picked by id this frame; they get frame callbacks.
     composition_windows: &'a mut std::collections::HashSet<String>,
 }
@@ -5316,8 +5331,9 @@ impl crate::backend::composition::CompositionScene for WinitScene<'_> {
     fn offscreen_damage(
         &mut self,
         ctx: &crate::backend::composition::SceneContext,
+        nodes: &[crate::backend::composition::CompositionNode],
     ) -> Vec<WinitRenderElements> {
-        crate::backend::damage::elements_for_output(self.extra_damage, ctx.output_geo)
+        crate::backend::damage::elements_for_texture(self.extra_damage, nodes, ctx.output_geo)
             .into_iter()
             .map(WinitRenderElements::Damage)
             .collect()
@@ -5331,12 +5347,21 @@ impl crate::backend::composition::CompositionScene for WinitScene<'_> {
         self.swap_scope(scope, false);
     }
 
-    fn texture(&self, element: TextureRenderElement<GlesTexture>) -> WinitRenderElements {
-        WinitRenderElements::Snapshot(element)
+    fn texture(
+        &self,
+        element: crate::backend::exact_texture::ExactTextureElement,
+    ) -> WinitRenderElements {
+        WinitRenderElements::Composited(element)
     }
 
     fn solid(&self, element: SolidColorRenderElement) -> WinitRenderElements {
         WinitRenderElements::Blink(element)
+    }
+
+    fn paint(&self, element: crate::backend::paint::StablePaintElement) -> WinitRenderElements {
+        WinitRenderElements::Decoration(crate::backend::decoration::DecorationSceneElements::Paint(
+            element,
+        ))
     }
 }
 
@@ -5360,7 +5385,7 @@ fn winit_window_stack_elements(
     let renderer: &mut GlesRenderer = scene.renderer;
     let state: &mut ShojiWM = scene.state;
     let output: &Output = scene.output;
-    let extra_damage: &mut Vec<crate::ssd::LogicalRect> = scene.extra_damage;
+    let extra_damage: &mut crate::backend::damage::PendingDamage = scene.extra_damage;
     {
         for (_window_index, window) in windows_top_to_bottom.iter().enumerate() {
             // Fullscreen fast path: everything but the
@@ -5522,10 +5547,10 @@ fn winit_window_stack_elements(
                     || (use_full_window_snapshot && window_has_snapshot_damage))
                 && let Some(decoration) = state.window_decorations.get(window)
             {
-                extra_damage.push(transformed_root_rect(
-                    decoration.layout.root.rect,
-                    decoration.visual_transform,
-                ));
+                extra_damage.add_window(
+                    &decoration.snapshot.id,
+                    transformed_root_rect(decoration.layout.root.rect, decoration.visual_transform),
+                );
             }
             if !primary {
             } else if use_full_window_snapshot {
@@ -5686,10 +5711,10 @@ fn winit_window_stack_elements(
 
                 for (order, element) in decoration::ordered_icon_elements_for_window(
                     renderer,
-                    &state.space,
                     &state.window_decorations,
-                    output,
                     window,
+                    output_geo,
+                    scale,
                     if use_full_window_snapshot {
                         1.0
                     } else {
@@ -5709,10 +5734,10 @@ fn winit_window_stack_elements(
 
                 for (order, element) in decoration::ordered_text_elements_for_window(
                     renderer,
-                    &state.space,
                     &state.window_decorations,
-                    output,
                     window,
+                    output_geo,
+                    scale,
                     if use_full_window_snapshot {
                         1.0
                     } else {

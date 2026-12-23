@@ -269,6 +269,7 @@ namespace で除外できるようにしています。さらに `layerSource()`
 | `pipeline` | ステージ配列 | 順に適用されるステージ |
 | `invalidate` | ポリシー | 再描画のタイミング（デフォルト: paddingなしのsource damage） |
 | `alpha` | `"opaque" \| "preserve"` | 最終出力のアルファ方針（デフォルト `"opaque"`） |
+| `optimize` | `{ lowResolutionInput?: boolean \| "auto" }` | パイプラインで行ってよい[処理の省略](#縮小したブラーの直後のシェーダー)（デフォルト `"auto"`） |
 | `outsets` | `EffectOutsets` | （ウィンドウ／レイヤー／ポップアップエフェクト）サーフェス境界の外側に描画 |
 
 ### ソース
@@ -337,7 +338,7 @@ COMPOSITOR.effect.window = () => ({
 
 | ステージ | 目的 |
 | --- | --- |
-| `dualKawaseBlur({radius, passes})` | 高速で広いブラー |
+| `dualKawaseBlur({radius, passes, scale})` | 高速で広いブラー |
 | `shaderStage(shader, {uniforms, textures})` | カスタム GLSL フラグメントシェーダーを実行 |
 | `noise({...})` | フィルムグレイン風のノイズを追加 |
 | `save(name)` / `blend(input, {...})` | 中間結果の保存／合成 |
@@ -348,6 +349,59 @@ COMPOSITOR.effect.window = () => ({
 `dualKawaseBlur`の`radius`はデフォルト`8`でサンプリング間隔を制御し、`passes`は
 デフォルト`2`でダウン／アップサンプルの深さを制御します（`0`〜`8`に制限）。どちらを
 変更しても`capturePadding`や`damagePadding`は自動変更されません。
+
+`scale`はデフォルト`1`で、ブラーを処理する解像度を制御します（`0.1`〜`1`に制限）。
+`dualKawaseBlur({radius: 4, passes: 2, scale: 0.5})`は、`scale`なしとほぼ同じ見た目の
+まま GPU 時間を大きく減らします。高リフレッシュレートのモニターでウィンドウ全面を
+ぼかす場合など、大きなブラーが動く場面で特に有効です。ブラーの幅は`scale`によって
+変わらないので、`radius`や`passes`の調整は不要です。影響を受けるのはブラーだけで、
+前後のステージは等倍で処理されます。効果が最も大きいのは、ブラーだけのパイプラインと、
+直後が[小さい結果をそのまま読めるシェーダー](#縮小したブラーの直後のシェーダー)の場合です。
+それ以外のステージが後ろにある場合は、先に等倍へ戻す処理が入ります。`0.5`より小さい値では、
+細かい模様が動くときにちらつくことがあります。
+
+#### 縮小したブラーの直後のシェーダー
+
+`scale`を下げた`dualKawaseBlur`の直後の`shaderStage`は、ブラーの小さい画像を直接読めます。
+等倍に拡大する処理を省けるので、その分速くなります。ステージ自体は今までどおり全ピクセルを
+描くため、マスクや角丸の輪郭は粗くなりません。`effect.texture_size_phy_px`などの値も
+変わりません。
+
+シェーダーが`tex`を`texture2D(tex, effect.texture_uv)`の形だけで読む場合は、自動でこの方法に
+なります。どちらの方法でも、丸め誤差を除いて同じ色になるためです。判定ではソースがこの形で
+あることを厳密に確認します。`effect`を書き換える、座標を受け取る関数を通して`tex`を読む、
+`#`で始まるディレクティブを含む、といったシェーダーには、等倍に拡大した画像を渡します。
+自分で決めたい場合は`optimize`を指定してください。
+
+```ts
+compileLayerEffect({
+  input: backdropSource(),
+  pipeline: [
+    dualKawaseBlur({ radius: 4, passes: 2, scale: 0.25 }),
+    shaderStage(loadShader('./shaders/refraction.frag')),
+  ],
+  optimize: { lowResolutionInput: true },
+});
+```
+
+| `lowResolutionInput` | 動作 |
+| --- | --- |
+| `"auto"`（デフォルト） | 結果が変わらないシェーダーにだけ使う |
+| `true` | どのシェーダーにも使う。`tex`を別の座標で読むシェーダーでは、結果がごくわずかに変わることがある |
+| `false` | 使わない |
+
+省略した場合は`"auto"`と同じです。既定の設定では、シェーダーを読んだり書き換えたりする人が
+この処理に気づけるように、`"auto"`を明示しています。
+
+指定は、そのエフェクトのシェーダーステージだけに効きます。`unit()`や`renderTo()`の中の
+エフェクトには、それぞれの`optimize`が使われます。ブラーの直後が`save()`や`blend()`の場合は、
+常に等倍へ拡大した画像を渡します。
+
+表示の乱れが自動の省略によるものかを調べるには、`SHOJI_NO_EFFECT_SHORTCUTS=1`を付けて
+コンポジターを起動してください。`lowResolutionInput: true`の指定も含めて省略がすべて無効になり、
+パイプラインが書かれたとおりに処理されます。
+
+#### シェーダーステージ
 
 `shaderStage` はシェーダー（パス、または `loadShader(path)` ハンドル）に加えて、
 `uniforms`（シェーダーに渡す数値・色）と `textures`（名前で束縛する追加のソース

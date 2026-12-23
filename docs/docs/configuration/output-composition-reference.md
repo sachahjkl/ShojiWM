@@ -68,12 +68,28 @@ A render texture drawn flat.
 
 ### `<Solid>`
 
-A solid fill.
+A solid fill, or a box with rounded corners, a border and shadows.
 
 | Prop | Type | |
 | --- | --- | --- |
 | `color` | *signal* `CompositionColor` | `"#rgb"`, `"#rgba"`, `"#rrggbb"`, `"#rrggbbaa"`, or `[r, g, b, a]` in 0 to 1. |
 | `x`, `y`, `width`, `height` | *signal* `number` | As for `<TextureView>`. |
+| `borderRadius` | *signal* `number` | Rounded corners, in logical pixels. |
+| `border` | *signal* `{ px, color }` | A border inside the rectangle. |
+| `boxShadow` | *signal* `{ x?, y?, blur?, spread?, color }` or an array of them | Shadows around the rectangle, as in CSS: never under it, the first on top. |
+
+With a transparent `color` only the border and the shadows show, which makes a
+selection frame:
+
+```tsx
+<Solid
+  x={rect.x - 6} y={rect.y - 6} width={rect.width + 12} height={rect.height + 12}
+  color="#00000000"
+  borderRadius={18}
+  border={{ px: 3, color: "#d0bcff" }}
+  boxShadow={{ blur: 24, color: "#d0bcff66" }}
+/>
+```
 
 ### `<Scene3D>`
 
@@ -86,11 +102,37 @@ layer of the composition.
 | `x`, `y`, `width`, `height` | *signal* `number` | The scene's viewport. Omitted: the whole area. |
 | `clearColor` | *signal* `CompositionColor` | Behind the planes (default transparent). |
 | `antialias` | *signal* `boolean` | 4x multisampled edges (default true). |
+| `optimize` | *signal* `{ frontToBack?: boolean \| "auto" }` | [Shortcuts](#front-to-back) the compositor may take (default `"auto"`). |
 
-Planes are drawn far to near; translucent planes blend over what lies behind them.
+The nearest plane hides the others; translucent planes blend over what lies behind them.
 Fully transparent parts of a texture (a window texture's empty shadow margin) do not
 hide what is behind them. Planes at the same depth fight; keep overlapping planes
 apart in z.
+
+Multisampling costs a lot on a 4K output. It only smooths the edges of planes, so it
+makes no visible difference for planes whose texture is transparent all around, such as
+[window textures](./output-composition-recipes.md#per-window-textures) with a margin for
+their shadow: set `antialias={false}` there, as the default window switcher does.
+
+#### Front to back
+
+Where planes overlap, the compositor can draw their opaque parts from front to back and
+skip what is hidden, as games do. It saves the most when several large planes cover each
+other. Translucent parts always blend back to front.
+
+```tsx
+<Scene3D camera={camera} optimize={{ frontToBack: "auto" }}>
+```
+
+| `frontToBack` | Effect |
+| --- | --- |
+| `"auto"` (default) | As far as the result stays the same; scenes whose planes cross or lie on each other skip a little less |
+| `true` | Skips as much as possible in any scene; a translucent part lying exactly on another plane may disappear |
+| `false` | Never |
+
+Leaving it out is the same as `"auto"`. The default config writes `"auto"` out, so that
+anyone reading its window switcher knows the shortcut is there. If a scene looks wrong,
+`false` tells whether the shortcut is behind it.
 
 ### `<Plane>`
 

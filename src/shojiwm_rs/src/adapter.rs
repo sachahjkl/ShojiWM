@@ -1233,6 +1233,15 @@ impl ConfigRuntime for ReactiveRuntime {
                         });
                         RuntimeReply::PointerHook(pointer_hook(invoked))
                     }
+                    InputRequest::GesturePinch(event) => {
+                        let invoked = batch(|| {
+                            emit(
+                                |listeners| listeners.gesture_pinch.clone(),
+                                |listener| listener(event),
+                            )
+                        });
+                        RuntimeReply::PointerHook(pointer_hook(invoked))
+                    }
                     InputRequest::PointerRegion(event) => {
                         let handler = with_registry(|registry| {
                             registry.region_handlers.get(&event.id).cloned()
@@ -1397,6 +1406,12 @@ impl ConfigRuntime for ReactiveRuntime {
                             |listener| listener(&event),
                         )
                     });
+                }
+                RuntimeEvent::SourcePick(request) => {
+                    batch(|| crate::portal::deliver(request));
+                }
+                RuntimeEvent::SourcePickCancelled { id } => {
+                    batch(|| crate::portal::withdraw(id));
                 }
             }
             Ok(())

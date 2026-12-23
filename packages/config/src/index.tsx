@@ -21,6 +21,7 @@ import {
 } from "./window-manager";
 import { createWindowGrid } from "./window-grid";
 import { createFlip3D } from "./flip-3d";
+import { createOverview } from "./overview";
 import { installDragAndDrop } from "./drag-and-drop";
 import { bindLidPolicy } from "./lid-policy";
 import { createWindowComposition, windowStackOrder } from "./window-composition";
@@ -98,17 +99,31 @@ const WINDOW_SWITCHER = (
   titlebarButtonAt: captionButtonAt,
 });
 
+// Overview (Super+O or four fingers up): all workspaces of the monitor under
+// the cursor from further away (./overview.tsx).
+const OVERVIEW = createOverview({
+  windowManager: HYBRID_WINDOW_MANAGER,
+  stackOrder: (window) => windowStackOrder(HYBRID_WINDOW_MANAGER, window),
+});
+
 // Drag and drop: the dragged image on a card with the action and the kind of
 // data, flying back when a drop is refused (./drag-and-drop.tsx).
 installDragAndDrop();
 COMPOSITOR.rendering.composition = (output) =>
-  WINDOW_SWITCHER.compose(output) ?? <DefaultComposition />;
+  OVERVIEW.compose(output) ?? WINDOW_SWITCHER.compose(output) ?? <DefaultComposition />;
 
-// Window backdrop effects end with this stage so they can fade back in after
-// the switcher closes.
+// The switcher and the overview draw windows into textures of their own, where
+// there is no backdrop to blur. Window backdrop effects end with this stage so
+// they can fade back in afterwards.
+const blurSuspended = computed(
+  () => WINDOW_SWITCHER.blurSuspended() || OVERVIEW.blurSuspended(),
+);
+const backdropStrength = computed(() =>
+  Math.min(WINDOW_SWITCHER.backdropStrength(), OVERVIEW.backdropStrength()),
+);
 const backdropFade = () =>
   shaderStage(loadShader("./src/effect/backdrop-fade.frag"), {
-    uniforms: { strength: WINDOW_SWITCHER.backdropStrength },
+    uniforms: { strength: backdropStrength },
   });
 const HOT_RELOAD_WINDOW_MANAGER_STATE = "config.hybrid-window-manager";
 const HOT_RELOAD_THEME = "config.md3e-theme";
@@ -381,6 +396,16 @@ COMPOSITOR.process.once("shell", {
   command: `exec ${SHELL}`,
   runPolicy: "once-per-session",
 });
+// Screen sharing: which screen or window to share is asked in shoji-bar-4's
+// dialog (`shoji-bar-4 pick-source`). Without the shell running, the portal
+// asks with its own window.
+COMPOSITOR.portal.onSourcePick((request, context) =>
+  COMPOSITOR.portal.runPicker(`${SHELL} pick-source`, request, context),
+);
+// How often a screencast captures. "auto" follows the app: OBS set to 60 fps
+// costs 60 captures a second, not one per refresh. "max" captures every
+// refresh. The next screencast to start picks up a change.
+COMPOSITOR.portal.screencast = { maxFps: "auto" };
 // cliphist clipboard history watchers. Text and image need separate watchers;
 // run as services so they are restarted if they ever exit.
 COMPOSITOR.process.service("cliphist-text", {
@@ -466,6 +491,9 @@ COMPOSITOR.key.bind("toggle-tiling-mode", "Super+S", () => {
 });
 COMPOSITOR.key.bind("window-switcher", "Super+Tab", () => {
   WINDOW_SWITCHER.open(HYBRID_WINDOW_MANAGER.getCurrentMonitorName());
+});
+COMPOSITOR.key.bind("overview", "Super+O", () => {
+  OVERVIEW.toggle(HYBRID_WINDOW_MANAGER.getCurrentMonitorName());
 });
 COMPOSITOR.key.bind("close-focused-window", "Super+Q", () => {
   HYBRID_WINDOW_MANAGER.closeFocusedWindow();
@@ -628,16 +656,20 @@ HYBRID_WINDOW_MANAGER.configureWorkspaceGestureSpeed({
 });
 
 // Blur behind the regions clients ask for (ext-background-effect). Off while
-// the window switcher is shown, then faded back in like the window backdrops.
+// the window switcher or the overview is shown, then faded back in like the window backdrops.
 const BACKGROUND_BLUR = compileEffect({
   input: backdropSource(),
   capturePadding: 24,
   invalidate: { kind: "on-source-damage-box", damagePadding: 8 },
   alpha: "preserve",
-  pipeline: [dualKawaseBlur({ radius: 4, passes: 2 }), backdropFade()],
+  // The shader after the blur reads its quarter-size result directly, instead
+  // of one scaled back up to full resolution first. "auto" does so only while
+  // the shader looks the same either way; true allows it for any shader.
+  optimize: { lowResolutionInput: "auto" },
+  pipeline: [dualKawaseBlur({ radius: 4, passes: 2, scale: 0.25 }), backdropFade()],
 });
 COMPOSITOR.effect.background_effect = computed(() =>
-  WINDOW_SWITCHER.blurSuspended() ? null : BACKGROUND_BLUR,
+  blurSuspended() ? null : BACKGROUND_BLUR,
 );
 
 const LAYER_BLUR_MASK = compileLayerEffect({
@@ -648,8 +680,10 @@ const LAYER_BLUR_MASK = compileLayerEffect({
   // to the layer's own alpha), so the pipeline's alpha must survive the
   // finish/display passes instead of being forced opaque.
   alpha: "preserve",
+  // As for BACKGROUND_BLUR; the mask itself stays at full resolution.
+  optimize: { lowResolutionInput: "auto" },
   pipeline: [
-    dualKawaseBlur({ radius: 4, passes: 2 }),
+    dualKawaseBlur({ radius: 4, passes: 2, scale: 0.25 }),
     shaderStage(loadShader("./src/effect/layer-blur-mask.frag"), {
       textures: {
         layer_mask: layerSource(),
@@ -682,8 +716,10 @@ const POPUP_BLUR = compilePopupEffect({
   // to the layer's own alpha), so the pipeline's alpha must survive the
   // finish/display passes instead of being forced opaque.
   alpha: "preserve",
+  // As for BACKGROUND_BLUR; the mask itself stays at full resolution.
+  optimize: { lowResolutionInput: "auto" },
   pipeline: [
-    dualKawaseBlur({ radius: 4, passes: 2 }),
+    dualKawaseBlur({ radius: 4, passes: 2, scale: 0.25 }),
     shaderStage(loadShader("./src/effect/layer-blur-mask.frag"), {
       textures: {
         layer_mask: popupSource(),
@@ -792,6 +828,9 @@ COMPOSITOR.event.onPointerMove((event) => {
 });
 
 COMPOSITOR.event.onGestureSwipe((event) => {
+  if (OVERVIEW.onGestureSwipe(event)) {
+    return;
+  }
   HYBRID_WINDOW_MANAGER.onGestureSwipe(event);
   scheduleWorkspaceBroadcast();
 });
@@ -844,7 +883,7 @@ COMPOSITOR.event.onWindowActivateRequest((event) => {
 
 COMPOSITOR.window.composition = createWindowComposition(
   HYBRID_WINDOW_MANAGER,
-  WINDOW_SWITCHER,
+  { blurSuspended, isSelected: WINDOW_SWITCHER.isSelected },
 );
 
 export default COMPOSITOR;

@@ -94,6 +94,7 @@ pub struct Compositor {
     pub session: SessionController,
     pub power: crate::power::PowerController,
     pub gpu: crate::gpu::GpuController,
+    pub portal: crate::portal::PortalController,
 }
 
 /// The one compositor. Use it like the TypeScript global.
@@ -116,6 +117,7 @@ pub const COMPOSITOR: Compositor = Compositor {
     session: SessionController,
     power: crate::power::PowerController,
     gpu: crate::gpu::GpuController,
+    portal: crate::portal::PortalController,
 };
 
 /// Passed to [`Compositor::on_enable`] listeners.
@@ -935,7 +937,7 @@ impl InputController {
         runtime::global().keyboard_focus.read_only()
     }
 
-    /// Take all keyboard, pointer button, scroll and swipe input until
+    /// Take all keyboard, pointer button, scroll, swipe and pinch input until
     /// [`InputGrab::release`]; see [`crate::input_grab`]. A new grab
     /// replaces (and cancels) the current one.
     pub fn grab(&self, options: InputGrabOptions) -> InputGrab {
@@ -1634,8 +1636,17 @@ impl EventController {
         add_filtered(|listeners| listeners.gesture_swipe_async.push(Rc::new(listener)));
     }
 
+    /// Touchpad pinches (begin, update, end or cancel), answered before the
+    /// compositor moves on. Clients never receive pinches; one that begins
+    /// under an input grab goes to the grab instead.
+    pub fn on_gesture_pinch(
+        &self,
+        listener: impl Fn(&shojiwm_lib::ssd::GesturePinchEventSnapshot) + 'static,
+    ) {
+        add_filtered(|listeners| listeners.gesture_pinch.push(Rc::new(listener)));
+    }
+
     /// Touchpad pinches (begin, update, end or cancel), after the fact.
-    /// Nothing else receives pinches.
     pub fn on_gesture_pinch_async(
         &self,
         listener: impl Fn(&shojiwm_lib::ssd::GesturePinchEventSnapshot) + 'static,

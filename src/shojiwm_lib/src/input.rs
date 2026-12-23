@@ -1185,16 +1185,23 @@ impl ShojiWM {
         }
     }
 
+    /// Pinches go to the config only (no client takes them). Like a swipe, one
+    /// that began under an input grab belongs to the grab to its end.
     fn dispatch_gesture_pinch(
         &mut self,
         phase: GestureSwipePhaseSnapshot,
         timestamp: u64,
-        scale: f64,
         rotation: f64,
         delta_x: f64,
         delta_y: f64,
     ) {
-        if !self.runtime_gesture_pinch_async_enabled {
+        let Some(pinch) = self.runtime_gesture_pinch else {
+            return;
+        };
+        if !pinch.grabbed
+            && !self.runtime_gesture_pinch_enabled
+            && !self.runtime_gesture_pinch_async_enabled
+        {
             return;
         }
         let pointer_position = self
@@ -1206,8 +1213,8 @@ impl ShojiWM {
             .map(|output| output.name());
         let event = crate::ssd::GesturePinchEventSnapshot {
             phase,
-            fingers: self.runtime_gesture_pinch_fingers,
-            scale,
+            fingers: pinch.fingers,
+            scale: pinch.scale,
             rotation,
             delta_x,
             delta_y,
@@ -1218,8 +1225,22 @@ impl ShojiWM {
             output_name,
             timestamp,
         };
+        if pinch.grabbed {
+            self.dispatch_input_grab_event(InputGrabEventSnapshot::Pinch { event });
+            return;
+        }
         let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
-        self.config_runtime.gesture_pinch_async(event, now_ms);
+        if self.runtime_gesture_pinch_enabled {
+            match self.config_runtime.gesture_pinch(&event, now_ms) {
+                Ok(invocation) => self.handle_runtime_pointer_move_invocation(invocation),
+                Err(error) => {
+                    tracing::warn!(?error, "runtime gesture pinch event failed");
+                }
+            }
+        }
+        if self.runtime_gesture_pinch_async_enabled {
+            self.config_runtime.gesture_pinch_async(event, now_ms);
+        }
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -2739,23 +2760,27 @@ impl ShojiWM {
                     grabbed,
                 );
             }
-            // Pinches go to the config only (no client takes them).
             InputEvent::GesturePinchBegin { event, .. } => {
-                self.runtime_gesture_pinch_fingers = event.fingers();
+                self.runtime_gesture_pinch = Some(crate::state::RuntimeGesturePinchState {
+                    fingers: event.fingers(),
+                    scale: 1.0,
+                    grabbed: self.runtime_input_grab.is_some(),
+                });
                 self.dispatch_gesture_pinch(
                     GestureSwipePhaseSnapshot::Begin,
                     u64::from(event.time_msec()),
-                    1.0,
                     0.0,
                     0.0,
                     0.0,
                 );
             }
             InputEvent::GesturePinchUpdate { event, .. } => {
+                if let Some(pinch) = self.runtime_gesture_pinch.as_mut() {
+                    pinch.scale = event.scale();
+                }
                 self.dispatch_gesture_pinch(
                     GestureSwipePhaseSnapshot::Update,
                     u64::from(event.time_msec()),
-                    event.scale(),
                     event.rotation(),
                     event.delta_x(),
                     event.delta_y(),
@@ -2767,15 +2792,8 @@ impl ShojiWM {
                 } else {
                     GestureSwipePhaseSnapshot::End
                 };
-                self.dispatch_gesture_pinch(
-                    phase,
-                    u64::from(event.time_msec()),
-                    1.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                );
-                self.runtime_gesture_pinch_fingers = 0;
+                self.dispatch_gesture_pinch(phase, u64::from(event.time_msec()), 0.0, 0.0, 0.0);
+                self.runtime_gesture_pinch = None;
             }
             InputEvent::DeviceAdded { device }
                 if device.has_capability(smithay::backend::input::DeviceCapability::Switch) =>

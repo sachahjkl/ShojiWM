@@ -25,6 +25,7 @@ import {
   type WindowMoveEvent,
   type WindowResizeEvent,
   type WindowResizeRect,
+  type WindowStateKey,
 } from "shoji_wm";
 import type { ManagedWindowRect, WindowSizeConstraints } from "shoji_wm/types";
 import { playRectAnimation, stopRectAnimation } from "./window-animation";
@@ -1944,8 +1945,39 @@ export class HybridWindowManager {
     this.syncWorkspaces();
     return (
       this.workspaceForMonitor(this.currentMonitor) ??
+      // No output is on: a window opening now belongs where the user was.
+      Array.from(this.workspaces.values()).find((workspace) =>
+        workspace.isActive(),
+      ) ??
       this.workspaces.values().next().value
     );
+  }
+
+  /**
+   * The workspaces of `monitor` in order: the ones with windows, and the
+   * active one even while empty.
+   */
+  public workspacesOn(monitor: string): Workspace[] {
+    this.syncWorkspaces();
+    return Array.from(this.workspaces.values())
+      .filter(
+        (workspace) =>
+          workspace.monitor === monitor &&
+          (workspace.windowCount() > 0 || workspace.isActive()),
+      )
+      .sort((a, b) => a.index - b.index);
+  }
+
+  /** Ends a workspace slide on `monitor`, by keys or by fingers, where it is headed. */
+  public settleWorkspaces(monitor: string) {
+    if (this.workspaceGesture?.monitor === monitor) {
+      this.workspaceGesture = null;
+    }
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.monitor === monitor) {
+        workspace.showInstantly(workspace.isActive());
+      }
+    }
   }
 
   /** Name (connector) of the monitor under the cursor; updated on pointer move. */
@@ -2122,6 +2154,11 @@ export class HybridWindowManager {
        * animates the change itself.
        */
       instant?: boolean;
+      /**
+       * In a tiled workspace: "center" (the default) always scrolls the
+       * window to the middle, "ifNeeded" only when it is not whole in view.
+       */
+      pan?: "center" | "ifNeeded";
     } = {},
   ): boolean {
     const window = this.findWindowById(windowId);
@@ -2161,10 +2198,13 @@ export class HybridWindowManager {
       instant,
     });
 
-    // Always pan to the target inside the workspace (force-center even if it
-    // is already on-screen). This is the "go to this window" gesture.
+    // Pan to the target inside the workspace, by default even if it is
+    // already on-screen. This is the "go to this window" gesture.
     if (workspace.isTiled) {
-      workspace.panToWindow(window, { animate: !instant });
+      workspace.panToWindow(window, {
+        animate: !instant,
+        center: options.pan !== "ifNeeded" || !workspace.showsWholeTile(window),
+      });
     }
 
     // Focus last so it overrides switchWorkspaceTo's focusActiveWindow().
@@ -2268,7 +2308,7 @@ export class HybridWindowManager {
         index,
         monitor,
         this.naturalRootRect,
-        (window) => this.maximizedRectForWindow(window, monitor),
+        (window, monitor) => this.maximizedRectForWindow(window, monitor),
         (monitor) => this.getActiveWorkspaceIndex(monitor),
       );
       this.workspaces.set(key, workspace);
@@ -3632,6 +3672,14 @@ export class Workspace {
     }
   >();
   private initialTileStateToken = 0;
+  /**
+   * Windows added while the monitor was gone, with nothing to place them on
+   * (and the state they were restored from, if any). Placed once it is back.
+   */
+  private readonly unplacedWindowsById = new Map<
+    string,
+    WorkspaceWindowSnapshot | undefined
+  >();
   private readonly tileReorderTokenByWindowId = new Map<string, number>();
   private tileReorderToken = 0;
   private kineticScrollPoll: PollHandle | null = null;
@@ -3643,13 +3691,19 @@ export class Workspace {
     index: number,
     monitor: string,
     naturalRootRect: (window: WaylandWindow) => ManagedWindowRect,
-    maximizedRootRect: (window: WaylandWindow) => ManagedWindowRect,
+    maximizedRootRect: (
+      window: WaylandWindow,
+      monitor: string,
+    ) => ManagedWindowRect,
     activeWorkspaceIndex: (monitor: string) => number,
   ) {
     this.index = index;
     this.monitor = monitor;
     this.naturalRootRect = naturalRootRect;
-    this.maximizedRootRect = maximizedRootRect;
+    // Not the monitor given here: the workspace moves to another one when its
+    // own goes away (`moveToMonitor`).
+    this.maximizedRootRect = (window) =>
+      maximizedRootRect(window, this.monitor);
     this.activeWorkspaceIndex = activeWorkspaceIndex;
   }
 
@@ -3658,6 +3712,16 @@ export class Workspace {
     this.index = index;
     for (const window of this.windows) {
       this.syncWindowVisibleOutputs(window);
+      // The rects a window goes back to (unmaximized, out of fullscreen, tiling
+      // off) are on the old monitor too, where it would be out of sight.
+      this.clampRectStateToViewport(window, WINDOW_STATE_RESTORE_RECT);
+      this.clampRectStateToViewport(
+        window,
+        WINDOW_STATE_FULLSCREEN_RESTORE_RECT,
+      );
+      if (this.isTiled && this.shouldTile(window)) {
+        this.clampRectStateToViewport(window, WINDOW_STATE_FLOATING_RECT);
+      }
       if (window.state[WINDOW_STATE_FULLSCREEN]()) {
         window.state[WINDOW_STATE_RECT].set(this.fullscreenRootRect(window));
         continue;
@@ -3677,6 +3741,7 @@ export class Workspace {
         );
       }
     }
+    this.placeUnplacedWindows();
   }
 
   public addWindow(
@@ -3738,9 +3803,46 @@ export class Workspace {
     this.syncWindowVisibleOutputs(window);
 
     if (!COMPOSITOR.output.list.includes(this.monitor)) {
+      this.unplacedWindowsById.set(window.id, restored);
       return restored !== undefined;
     }
 
+    this.placeWindow(window, restored, {
+      animate: restored === undefined,
+      initialTileState: options.restoreScrollIfInitiallyFloating
+        ? {
+            scrollOffset: previousScrollOffset,
+            activeWindowId: previousActiveWindowId,
+          }
+        : undefined,
+    });
+    hotReloadDebug("workspace-add-window", {
+      monitor: this.monitor,
+      index: this.index,
+      windowId: window.id,
+      restored: restored !== undefined,
+      isTiledWorkspace: this.isTiled,
+      shouldTile: this.shouldTile(window),
+      activeWindowId: this.activeWindowId,
+      windowIds: this.windows.map((window) => window.id),
+      rect: window.state[WINDOW_STATE_RECT](),
+      floatingRect: window.state[WINDOW_STATE_FLOATING_RECT](),
+    });
+    return restored !== undefined;
+  }
+
+  /** Give a window that joined this workspace its place on the monitor. */
+  private placeWindow(
+    window: WaylandWindow,
+    restored: WorkspaceWindowSnapshot | undefined,
+    options: {
+      animate: boolean;
+      initialTileState?: {
+        scrollOffset: number;
+        activeWindowId: string | null;
+      };
+    },
+  ): void {
     if (restored?.floatingRect && !this.isTiled) {
       window.state[WINDOW_STATE_RECT].set(restored.floatingRect);
     } else if (this.isTiled && this.shouldTile(window)) {
@@ -3750,18 +3852,18 @@ export class Workspace {
       );
       if (restored?.tileWidth === undefined) {
         this.setTileWidthFromRect(window, initialRect, true);
-        if (options.restoreScrollIfInitiallyFloating) {
+        if (options.initialTileState) {
           this.rememberInitialTileState(
             window,
-            previousScrollOffset,
-            previousActiveWindowId,
+            options.initialTileState.scrollOffset,
+            options.initialTileState.activeWindowId,
           );
         }
         this.scrollToWindow(window);
       }
       this.applyLayout({
         suppressSSDRebuild: false,
-        animate: restored === undefined,
+        animate: options.animate,
         preserveMissingActive: restored !== undefined,
       });
     } else if (this.isTiled) {
@@ -3784,19 +3886,41 @@ export class Workspace {
         ),
       );
     }
-    hotReloadDebug("workspace-add-window", {
-      monitor: this.monitor,
-      index: this.index,
-      windowId: window.id,
-      restored: restored !== undefined,
-      isTiledWorkspace: this.isTiled,
-      shouldTile: this.shouldTile(window),
-      activeWindowId: this.activeWindowId,
-      windowIds: this.windows.map((window) => window.id),
-      rect: window.state[WINDOW_STATE_RECT](),
-      floatingRect: window.state[WINDOW_STATE_FLOATING_RECT](),
-    });
-    return restored !== undefined;
+  }
+
+  /** Place the windows that were added while the monitor was gone. */
+  private placeUnplacedWindows(): void {
+    if (
+      this.unplacedWindowsById.size === 0 ||
+      !COMPOSITOR.output.list.includes(this.monitor)
+    ) {
+      return;
+    }
+    for (const window of Array.from(this.windows)) {
+      if (!this.unplacedWindowsById.has(window.id)) {
+        continue;
+      }
+      const restored = this.unplacedWindowsById.get(window.id);
+      this.unplacedWindowsById.delete(window.id);
+      stopRectAnimation(window, WINDOW_STATE_RECT);
+      this.placeWindow(window, restored, { animate: false });
+      if (this.isTiled && this.shouldTile(window)) {
+        continue;
+      }
+      // Maximized and fullscreen had no monitor to fill either, and the rects
+      // to go back to were taken from the unplaced window.
+      const placedRect = window.state[WINDOW_STATE_RECT]();
+      if (window.state[WINDOW_STATE_MAXIMIZED]()) {
+        if (!restored?.restoreRect) {
+          window.state[WINDOW_STATE_RESTORE_RECT].set(placedRect);
+        }
+        window.state[WINDOW_STATE_RECT].set(this.maximizedRootRect(window));
+      }
+      if (window.state[WINDOW_STATE_FULLSCREEN]()) {
+        window.state[WINDOW_STATE_FULLSCREEN_RESTORE_RECT].set(placedRect);
+        window.state[WINDOW_STATE_RECT].set(this.fullscreenRootRect(window));
+      }
+    }
   }
 
   private rememberInitialTileState(
@@ -3827,6 +3951,7 @@ export class Workspace {
       this.windows.splice(index, 1);
       this.tileWidthByWindowId.delete(window.id);
       this.initialTileStateByWindowId.delete(window.id);
+      this.unplacedWindowsById.delete(window.id);
       this.tileReorderTokenByWindowId.delete(window.id);
       window.state[WINDOW_STATE_TILE_REORDERING].set(false);
       if (this.draggingWindowId === window.id) {
@@ -4037,6 +4162,7 @@ export class Workspace {
     if (!COMPOSITOR.output.list.includes(this.monitor)) {
       return;
     }
+    this.placeUnplacedWindows();
 
     if (this.isTiled) {
       const nextViewportRect = this.tileViewportRect();
@@ -4527,7 +4653,10 @@ export class Workspace {
    * normal `scrollToWindow` which is a no-op when already visible) and animate
    * the layout. Used by dock clicks and any other "jump to window" gesture.
    */
-  public panToWindow(window: WaylandWindow, options: { animate?: boolean } = {}) {
+  public panToWindow(
+    window: WaylandWindow,
+    options: { animate?: boolean; center?: boolean } = {},
+  ) {
     if (!this.isTiled) {
       return;
     }
@@ -4535,8 +4664,21 @@ export class Workspace {
       return;
     }
     this.activeWindowId = window.id;
-    this.scrollToWindow(window, { force: true });
+    this.scrollToWindow(window, { force: options.center ?? true });
     this.applyLayout({ animate: options.animate ?? true });
+  }
+
+  /** Whether the scroll position shows the whole of a tile. */
+  public showsWholeTile(window: WaylandWindow): boolean {
+    const tileable = this.tileableWindows();
+    const index = tileable.findIndex((current) => current.id === window.id);
+    if (index < 0) {
+      return false;
+    }
+    const viewportRect = this.tileViewportRect();
+    const left = this.tileLeftForIndex(tileable, index, viewportRect) - this.scrollOffset;
+    const right = left + this.tileWidthForWindow(window, viewportRect);
+    return left > -1 && right < read(viewportRect.width) + 1;
   }
 
   public focusWindowUnderPointer(
@@ -5485,6 +5627,16 @@ export class Workspace {
       width,
       height,
     };
+  }
+
+  private clampRectStateToViewport(
+    window: WaylandWindow,
+    key: WindowStateKey<ManagedWindowRect | null>,
+  ) {
+    const rect = window.state[key]();
+    if (rect) {
+      window.state[key].set(this.clampRectToViewport(rect));
+    }
   }
 
   private scrollToWindow(

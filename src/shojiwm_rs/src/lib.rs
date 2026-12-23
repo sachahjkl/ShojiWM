@@ -75,6 +75,7 @@ pub mod input_grab;
 pub mod ipc;
 pub mod output_composition;
 pub mod overlay;
+pub mod portal;
 pub mod power;
 mod published;
 pub mod reactive;
@@ -111,8 +112,8 @@ pub mod prelude {
         effect::{
             Effect, Include, Invalidate, PaintShader, ShaderStage, Source, Stage, StateTexture,
             SurfaceEffect, SurfaceEffects, Uniform, backdrop_source, blend, dual_kawase_blur,
-            image_source, layer_source, noise, paint_shader, popup_source, render_to,
-            render_to_if_dirty, save, saved, shader_input, shader_stage, state_source,
+            dual_kawase_blur_scaled, image_source, layer_source, noise, paint_shader, popup_source,
+            render_to, render_to_if_dirty, save, saved, shader_input, shader_stage, state_source,
             state_texture, unit, window_source, xray_backdrop_source,
         },
         gpu::{GpuSnapshot, GpuVendor, RenderGpuChoice},
@@ -128,6 +129,10 @@ pub mod prelude {
             perspective, pick_plane, project_point, screen_camera, transform3d,
         },
         overlay::{Overlay, OverlayHandle, OverlayPlacement, snapshot_source},
+        portal::{
+            ScreencastMaxFps, ScreencastOptions, SourcePick, SourcePickKind,
+            SourcePickOutputSnapshot, SourcePickRequestSnapshot, SourcePickWindowSnapshot,
+        },
         power::{
             LogindLidActions, PowerAction, PowerStateSnapshot, PowerTakeOverOptions, ResumeSnapshot,
         },
@@ -145,10 +150,12 @@ pub mod prelude {
         window::{AnimationMode, ManagedAnimation, Window, WindowStateKey},
         window_stack::{Placement, WindowStack},
     };
+    pub use shojiwm_lib::backend::composition::FrontToBack;
     pub use shojiwm_lib::ssd::{
-        AlignItems, BlendMode, BoxShadow, Color, EffectRegion, ImageFit, JustifyContent, Overflow,
-        PointerEvents, PopupAlign, PopupCollision, PopupDismissReason, PopupLayer, PopupMode,
-        PopupPlacement, StylePosition, TextShadow, WindowAction, WindowContentType,
+        AlignItems, BlendMode, BoxShadow, Color, EffectRegion, ImageFit, JustifyContent,
+        LowResolutionInput, Overflow, PointerEvents, PopupAlign, PopupCollision,
+        PopupDismissReason, PopupLayer, PopupMode, PopupPlacement, StylePosition, TextShadow,
+        WindowAction, WindowContentType,
     };
 }
 

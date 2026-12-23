@@ -204,6 +204,15 @@ impl RuntimeHandle {
         }
     }
 
+    /// Ask the runtime to pick a screen-sharing source.
+    pub fn post_source_pick(&mut self, request: crate::source_pick::SourcePickRequestSnapshot) {
+        self.post(0.0, RuntimeEvent::SourcePick(request));
+    }
+
+    pub fn post_source_pick_cancelled(&mut self, id: u64) {
+        self.post(0.0, RuntimeEvent::SourcePickCancelled { id });
+    }
+
     pub fn post_resume(&mut self, resume: ResumeSnapshot) {
         self.post(0.0, RuntimeEvent::Resume(resume));
     }
@@ -533,6 +542,14 @@ impl RuntimeHandle {
 
     pub fn gesture_swipe_async(&mut self, event: GestureSwipeEventSnapshot, now_ms: u64) {
         self.post(now_ms as f64, RuntimeEvent::GestureSwipe(event));
+    }
+
+    pub fn gesture_pinch(
+        &mut self,
+        event: &crate::ssd::GesturePinchEventSnapshot,
+        now_ms: u64,
+    ) -> Result<DecorationPointerMoveAsyncInvocation, RuntimeError> {
+        self.pointer_hook_reply("gesture pinch", now_ms, InputRequest::GesturePinch(event))
     }
 
     pub fn gesture_pinch_async(

@@ -821,15 +821,18 @@ impl CompositorHandler for ShojiWM {
                                 rect,
                             }),
                     );
-                // The surface elements carry the commit's own damage; repainting the
-                // whole frame here would redraw the window, and any blur under or over
-                // it, for every frame the client draws. Composition targets still
-                // take the whole frame.
+                // The surface elements carry the commit's own damage, in the output's frame
+                // and in composition textures alike; repainting the whole window here would
+                // redraw it, and any blur under or over it, for every frame the client
+                // draws. Only a scaled window in a texture is drawn from a snapshot, which
+                // does not report what changed in it.
                 if self.window_drawn_by_composition(&window)
                     && let Some(decoration) = self.window_decorations.get(&window)
+                    && (decoration.visual_transform.scale_x != 1.0
+                        || decoration.visual_transform.scale_y != 1.0)
                 {
                     self.pending_decoration_damage
-                        .push(decoration.layout.root.rect);
+                        .add_window(&snapshot.id, decoration.layout.root.rect);
                 }
                 if let Some(top) = window.toplevel() {
                     debug!(surface = ?top.wl_surface().id(), "toplevel commit matched mapped window");
@@ -845,6 +848,19 @@ impl CompositorHandler for ShojiWM {
                     app_id = ?snapshot.app_id,
                     "frame liveness: idle window commit ignored for redraw",
                 );
+            }
+            // No repaint clears the FIFO barrier this commit set on a window drawn on no
+            // output; left set, the client's next frame waits for it for good.
+            let holds_fifo_barrier = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<smithay::wayland::fifo::FifoBarrierCachedState>()
+                    .current()
+                    .barrier
+                    .is_some()
+            });
+            if holds_fifo_barrier && !self.window_drawn_on_any_output(&window) {
+                self.schedule_hidden_window_barriers();
             }
         }
 
@@ -961,6 +977,8 @@ impl CompositorHandler for ShojiWM {
                 state.loop_handle.insert_idle(|state| {
                     let loop_handle = state.loop_handle.clone();
                     crate::backend::tty::arm_commit_timing_timers(state, &loop_handle);
+                    // The output timers above only see windows they draw.
+                    state.schedule_hidden_window_barriers();
                 });
             }
         });

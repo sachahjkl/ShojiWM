@@ -89,6 +89,29 @@ moment later — switch the game to windowed mode first, then press the key.
 See [Flip 3D](#flip-3d) below. With `WINDOW_SWITCHER_STYLE = "grid"` in
 `index.tsx`, `Super` + `Tab` opens the [window grid](#window-grid) instead.
 
+### Overview
+
+Every workspace of the monitor under the cursor, stacked top to bottom and seen
+from further away (`packages/config/src/overview.tsx`), over the darkened
+wallpaper. Minimized windows are not shown. Going to a tiled window scrolls its
+workspace only when the window is not whole in view there.
+
+| Shortcut | Action |
+| --- | --- |
+| `Super` + `O`, four-finger swipe up | Open the overview (the swipe carries the view along) |
+| `←` / `→` | Pick the window to the left / right in the same workspace |
+| `↑` / `↓`, mouse wheel | Pick the nearest window in the previous / next workspace |
+| Move the pointer onto a window | Pick it (the view stays where it is) |
+| `Return`, `Space`, four-finger swipe down | Go to the picked window |
+| Click a window or a workspace | Go there |
+| Two-finger scroll, three-finger swipe, dragging beside the windows | Move the view |
+| Pinch | Zoom about the cursor; all the way in enters that workspace |
+| `Escape`, `Super` + `O`, click outside the workspaces | Back to where it was opened |
+
+The constants at the top of `overview.tsx` set the zoom, the gaps, how dark the
+wallpaper is, the speed of the gestures and the motion. The frame round the picked window has the
+`primary` color of the scheme.
+
 ### System (built into the compositor)
 
 These are hard-wired in the compositor itself, not defined by the config — so
@@ -230,9 +253,11 @@ See [Input devices](./input.md) to change these.
 - A **background blur** is provided for clients that request it via the
   `ext-background-effect-v1` protocol (e.g. translucent apps that ask the
   compositor to blur behind them).
-- Every window gets a blurred backdrop, which shows through translucent
-  clients (kitty's `background_opacity`, ...). The title bar is opaque
-  (`TITLE_BAR_ALPHA` below 1 lets it show there too).
+- **Terminals** (kitty and Ghostty) get a blurred backdrop, which shows through
+  with `background_opacity` and the like. Add other translucent apps to
+  `BLURRED_APPS` in `src/md3e/decoration.tsx`; each blurred window costs GPU
+  time, even when it is opaque. The title bar is opaque (`TITLE_BAR_ALPHA`
+  below 1 lets the blur show there too).
 - **Layer surfaces** (bars, docks) and **layer popups** (menus) are blurred
   behind, unless a surface opts out with the `no_blur` namespace (and
   shoji-bar-4's wallpaper).

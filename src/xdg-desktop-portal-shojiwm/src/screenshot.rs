@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
+use crate::compositor_picker::PickPurpose;
 use crate::picker::{PickResult, PickerHandle};
 use crate::sources::{self, Capture, OutputTarget, SourceKind, SourceUpdate, source_types};
 
@@ -48,7 +49,10 @@ impl Screenshot {
             request_key.clone(),
             source_types::MONITOR,
             init_tx,
-            self.thumbnail_tx.clone(),
+            self.picker
+                .shows_thumbnails()
+                .await
+                .then(|| self.thumbnail_tx.clone()),
         );
         let sources = init_rx.await.unwrap_or_default();
         // The frontend's Request.Close does not reach this backend, so the
@@ -56,7 +60,14 @@ impl Screenshot {
         let (_keep_open, cancelled) = tokio::sync::watch::channel(false);
         let picked = self
             .picker
-            .pick(request_key.clone(), app_id, sources, cancelled, false)
+            .pick(
+                PickPurpose::Screenshot,
+                request_key.clone(),
+                app_id,
+                sources,
+                cancelled,
+                false,
+            )
             .await;
         self.picker.cancel(&request_key);
         let _ = tokio::task::spawn_blocking(move || drop(stream_guard)).await;

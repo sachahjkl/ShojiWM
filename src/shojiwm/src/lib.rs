@@ -20,6 +20,7 @@ use shojiwm_lib::{
 };
 
 pub use evaluator::EmbeddedDecorationEvaluator;
+mod process_run;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TypeScriptLauncher;
@@ -173,6 +174,9 @@ impl ConfigRuntime for TypeScriptRuntime {
                 InputRequest::GestureSwipe(event) => {
                     RuntimeReply::PointerHook(evaluator.gesture_swipe(event, now)?)
                 }
+                InputRequest::GesturePinch(event) => {
+                    RuntimeReply::PointerHook(evaluator.gesture_pinch(event, now)?)
+                }
                 InputRequest::PointerRegion(event) => {
                     RuntimeReply::PointerHook(evaluator.pointer_region(event, now)?)
                 }
@@ -232,8 +236,12 @@ impl ConfigRuntime for TypeScriptRuntime {
             RuntimeEvent::KeyboardLocks(_) => {}
             RuntimeEvent::PointerMove(event) => self.evaluator.pointer_move_async(event, now),
             RuntimeEvent::GestureSwipe(event) => self.evaluator.gesture_swipe_async(event, now),
-            // The TypeScript API has no pinch hook.
+            // The TypeScript API takes pinches synchronously (`InputRequest::GesturePinch`).
             RuntimeEvent::GesturePinch(_) => {}
+            RuntimeEvent::SourcePick(request) => self.evaluator.push_source_pick(request),
+            RuntimeEvent::SourcePickCancelled { id } => {
+                self.evaluator.push_source_pick_cancelled(id);
+            }
         }
     }
 
