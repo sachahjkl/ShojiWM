@@ -20,6 +20,10 @@
 //! holds it for 800 ms before the release, long enough for key repeat. The
 //! answer comes once the event loop has pressed the chord.
 //!
+//! `lease-output NAME WIDTH HEIGHT REFRESH_MHZ\n` creates a headless output.
+//! After `ok\n`, keep the connection open. EOF, extra data, or a socket error
+//! removes the output that this connection created.
+//!
 //! The screen-sharing portal asks the config which source to share (see
 //! [`crate::source_pick`]):
 //!
@@ -36,10 +40,12 @@
 //! own; closing the connection first withdraws it.
 
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -47,16 +53,16 @@ use smithay::reexports::calloop::{
     LoopHandle,
     channel::{Event as ChannelEvent, Sender, channel},
 };
-use std::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::state::ShojiWM;
 
 pub const SOCKET_ENV: &str = "SHOJIWM_SOCKET";
 
-/// How long a connection may take to send its command line. Only a client
-/// that connects and then says nothing ever waits this long.
+/// How long the listener waits for more bytes in the command line.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_LINE_BYTES: u64 = 1024 * 1024;
+const MAX_LEASES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -80,6 +86,59 @@ pub enum Command {
 enum Line {
     Command(Command),
     PickSource(crate::source_pick::PortalPickRequest),
+    LeaseOutput(LeaseOutput),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeaseOutput {
+    pub(crate) name: String,
+    width: i32,
+    height: i32,
+    refresh: i32,
+}
+
+impl LeaseOutput {
+    pub(crate) fn parse(
+        name: &str,
+        width: &str,
+        height: &str,
+        refresh: &str,
+    ) -> Result<Self, String> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("invalid output name".into());
+        }
+        let output = Self {
+            name: name.into(),
+            width: width.parse().map_err(|_| "invalid output width")?,
+            height: height.parse().map_err(|_| "invalid output height")?,
+            refresh: refresh.parse().map_err(|_| "invalid output refresh")?,
+        };
+        crate::headless_output::check_mode(output.width, output.height, output.refresh)?;
+        Ok(output)
+    }
+
+    pub(crate) fn connect(&self) -> Result<UnixStream, String> {
+        let mut stream = connect()?;
+        stream
+            .set_read_timeout(Some(REPLY_TIMEOUT))
+            .map_err(|error| error.to_string())?;
+        stream
+            .set_write_timeout(Some(REPLY_TIMEOUT))
+            .map_err(|error| error.to_string())?;
+        writeln!(
+            stream,
+            "lease-output {} {} {} {}",
+            self.name, self.width, self.height, self.refresh
+        )
+        .map_err(|error| error.to_string())?;
+        read_ok(&stream)?;
+        Ok(stream)
+    }
 }
 
 impl Line {
@@ -88,6 +147,19 @@ impl Line {
             return serde_json::from_str(json)
                 .map(Self::PickSource)
                 .map_err(|error| format!("bad source pick request: {error}"));
+        }
+        let mut words = line.split_ascii_whitespace();
+        if words.next() == Some("lease-output") {
+            let (Some(name), Some(width), Some(height), Some(refresh), None) = (
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+                words.next(),
+            ) else {
+                return Err("expected lease-output NAME WIDTH HEIGHT REFRESH_MHZ".into());
+            };
+            return LeaseOutput::parse(name, width, height, refresh).map(Self::LeaseOutput);
         }
         Command::parse(line)
             .map(Self::Command)
@@ -145,6 +217,12 @@ enum Request {
         reply: mpsc::Sender<crate::source_pick::SourcePickAnswer>,
     },
     PickWithdrawn(u64),
+    LeaseOutput {
+        id: u64,
+        output: LeaseOutput,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    LeaseOutputClosed(u64),
 }
 
 /// Where the compositor on `wayland_display` listens.
@@ -189,7 +267,8 @@ pub fn start(
     };
 
     let (sender, receiver) = channel::<Request>();
-    if let Err(error) = loop_handle.insert_source(receiver, |event, _, state| {
+    let mut leased_outputs = HashMap::new();
+    if let Err(error) = loop_handle.insert_source(receiver, move |event, _, state| {
         let ChannelEvent::Msg(request) = event else {
             return;
         };
@@ -226,6 +305,35 @@ pub fn start(
                 state.begin_source_pick(id, request, reply);
             }
             Request::PickWithdrawn(id) => state.cancel_source_pick(id),
+            Request::LeaseOutput { id, output, reply } => {
+                let result = state.create_headless_output_with_refresh(
+                    &output.name,
+                    output.width,
+                    output.height,
+                    output.refresh,
+                    None,
+                );
+                match result {
+                    Ok(output) => {
+                        if reply.send(Ok(())).is_ok() {
+                            leased_outputs.insert(id, output.downgrade());
+                        } else {
+                            state.remove_headless_output_instance(&output);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            Request::LeaseOutputClosed(id) => {
+                if let Some(output) = leased_outputs
+                    .remove(&id)
+                    .and_then(|output| output.upgrade())
+                {
+                    state.remove_headless_output_instance(&output);
+                }
+            }
         }
     }) {
         warn!(%error, "failed to register the control socket channel");
@@ -248,11 +356,19 @@ pub fn start(
 }
 
 fn serve(listener: UnixListener, sender: Sender<Request>) {
+    let lease_slots = Arc::new(());
+    let mut next_lease_id = 0u64;
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
         };
-        let reply = match read_line(&stream) {
+        if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(REPLY_TIMEOUT)).is_err()
+        {
+            continue;
+        }
+        let mut reader = BufReader::new(stream);
+        let reply = match read_line(&mut reader) {
             Ok(Line::Command(command)) => {
                 let (reply_sender, reply_receiver) = mpsc::channel();
                 if sender
@@ -274,16 +390,75 @@ fn serve(listener: UnixListener, sender: Sender<Request>) {
                 let sender = sender.clone();
                 let spawned = std::thread::Builder::new()
                     .name("shojiwm-source-pick".into())
-                    .spawn(move || serve_source_pick(stream, request, sender));
+                    .spawn(move || serve_source_pick(reader.into_inner(), request, sender));
                 if let Err(error) = spawned {
                     warn!(%error, "failed to start a source pick thread");
                 }
                 continue;
             }
+            Ok(Line::LeaseOutput(output)) => {
+                // This listener owns one reference. Each lease thread owns one more.
+                if Arc::strong_count(&lease_slots) > MAX_LEASES {
+                    "error: too many output leases".into()
+                } else if let Ok(mut reply_stream) = reader.get_ref().try_clone() {
+                    let slot = Arc::clone(&lease_slots);
+                    let sender = sender.clone();
+                    let id = next_lease_id;
+                    next_lease_id = next_lease_id.wrapping_add(1);
+                    let spawned = std::thread::Builder::new()
+                        .name("shojiwm-output-lease".into())
+                        .spawn(move || {
+                            serve_output_lease(&mut reader, id, output, &sender);
+                            drop(slot);
+                        });
+                    if let Err(error) = spawned {
+                        warn!(%error, "failed to start an output lease thread");
+                        let _ =
+                            reply_stream.write_all(b"error: failed to start the output lease\n");
+                    }
+                    continue;
+                } else {
+                    "error: failed to reserve the output lease socket".into()
+                }
+            }
             Err(error) => format!("error: {error}"),
         };
-        let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
+        let _ = reader.get_ref().write_all(format!("{reply}\n").as_bytes());
     }
+}
+
+fn serve_output_lease(
+    reader: &mut BufReader<UnixStream>,
+    id: u64,
+    output: LeaseOutput,
+    sender: &Sender<Request>,
+) {
+    let (reply, answer) = mpsc::channel();
+    let mut stream = reader.get_ref();
+    if sender
+        .send(Request::LeaseOutput { id, output, reply })
+        .is_err()
+    {
+        let _ = stream.write_all(b"error: the compositor is shutting down\n");
+        return;
+    }
+
+    match answer.recv_timeout(REPLY_TIMEOUT) {
+        Ok(Ok(())) => {
+            if stream.write_all(b"ok\n").is_ok() && stream.set_read_timeout(None).is_ok() {
+                // Either EOF or any further input ends the one-line lease.
+                let _ = reader.read_exact(&mut [0]);
+            }
+        }
+        Ok(Err(error)) => {
+            let _ = writeln!(stream, "error: {error}");
+            return;
+        }
+        Err(_) => {
+            let _ = stream.write_all(b"error: the compositor did not create the output\n");
+        }
+    }
+    let _ = sender.send(Request::LeaseOutputClosed(id));
 }
 
 fn serve_source_pick(
@@ -340,22 +515,24 @@ fn peer_closed(stream: &UnixStream) -> bool {
     }
 }
 
-fn read_line(stream: &UnixStream) -> Result<Line, String> {
-    stream
-        .set_read_timeout(Some(READ_TIMEOUT))
-        .map_err(|error| error.to_string())?;
+fn read_line(reader: impl BufRead) -> Result<Line, String> {
     let mut line = String::new();
-    BufReader::new(stream)
+    reader
+        .take(MAX_LINE_BYTES + 1)
         .read_line(&mut line)
         .map_err(|error| error.to_string())?;
+    if line.len() as u64 > MAX_LINE_BYTES {
+        return Err("command line is too long".into());
+    }
+    if !line.ends_with('\n') {
+        return Err("command line must end with a newline".into());
+    }
     Line::parse(&line)
 }
 
-/// Client side: send `command` to the running compositor.
-///
 /// The socket comes from `SHOJIWM_SOCKET`, or failing that from
 /// `WAYLAND_DISPLAY`, so a shell started inside the session finds it either way.
-pub fn send(command: Command) -> Result<(), String> {
+fn connect() -> Result<UnixStream, String> {
     let path = std::env::var_os(SOCKET_ENV)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -367,15 +544,28 @@ pub fn send(command: Command) -> Result<(), String> {
         .ok_or_else(|| {
             format!("no running ShojiWM found ({SOCKET_ENV} and WAYLAND_DISPLAY are unset)")
         })?;
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|error| format!("cannot connect to {}: {error}", path.display()))?;
+    UnixStream::connect(&path)
+        .map_err(|error| format!("cannot connect to {}: {error}", path.display()))
+}
+
+/// Client side: send `command` to the running compositor.
+pub fn send(command: Command) -> Result<(), String> {
+    let mut stream = connect()?;
     stream
         .write_all(format!("{}\n", command.to_line()).as_bytes())
         .map_err(|error| error.to_string())?;
+    read_ok(&stream)
+}
+
+fn read_ok(stream: &UnixStream) -> Result<(), String> {
     let mut reply = String::new();
-    BufReader::new(&stream)
+    BufReader::new(stream)
+        .take(4096)
         .read_line(&mut reply)
         .map_err(|error| error.to_string())?;
+    if !reply.is_empty() && !reply.ends_with('\n') {
+        return Err("the compositor sent an incomplete reply".into());
+    }
     match reply.trim() {
         "ok" => Ok(()),
         "" => Err("the compositor closed the connection without answering".to_string()),
@@ -385,7 +575,20 @@ pub fn send(command: Command) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Line};
+    use super::{Command, Line, MAX_LINE_BYTES, read_line};
+
+    #[test]
+    fn command_lines_are_bounded_and_newline_terminated() {
+        let line = vec![b'x'; MAX_LINE_BYTES as usize + 1];
+        assert_eq!(
+            read_line(line.as_slice()),
+            Err("command line is too long".into())
+        );
+        assert_eq!(
+            read_line(&b"quit"[..]),
+            Err("command line must end with a newline".into())
+        );
+    }
 
     #[test]
     fn commands_round_trip_through_their_line() {

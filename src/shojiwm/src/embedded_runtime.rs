@@ -748,7 +748,7 @@ fn op_shoji_output_power(
 }
 
 /// `COMPOSITOR.output.create` / `resize` / `remove`. The SDK picks the name
-/// and checks the size; a `scale` of 0 is none.
+/// and checks the mode; zero scale or refresh means the config omitted it.
 #[op2(fast)]
 fn op_shoji_headless_output(
     #[string] action: &str,
@@ -756,20 +756,24 @@ fn op_shoji_headless_output(
     width: i32,
     height: i32,
     scale: f64,
+    refresh: i32,
 ) -> Result<(), std::io::Error> {
     use shojiwm_lib::headless_output::RuntimeHeadlessOutputRequest;
     let name = name.to_string();
+    let refresh = (refresh != 0).then_some(refresh);
     let request = match action {
         "create" => RuntimeHeadlessOutputRequest::Create {
             name,
             width,
             height,
             scale: (scale > 0.0).then_some(scale),
+            refresh,
         },
         "resize" => RuntimeHeadlessOutputRequest::Resize {
             name,
             width,
             height,
+            refresh,
         },
         "remove" => RuntimeHeadlessOutputRequest::Remove { name },
         _ => {

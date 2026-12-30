@@ -388,14 +388,15 @@ COMPOSITOR.output.setPower('on');
 ```ts
 const name = COMPOSITOR.output.create({width: 1280, height: 720}); // 'HEADLESS-1'
 COMPOSITOR.output.create({name: 'stream', width: 1920, height: 1080, scale: 1.5});
-COMPOSITOR.output.resize(name, {width: 1920, height: 1080});
+COMPOSITOR.output.resize(name, {width: 1920, height: 1080, refreshMilliHz: 75000});
 COMPOSITOR.output.remove(name);
 ```
 
 `COMPOSITOR.output.resize`（Rust では `resize(name, 1920, 1080)`）は出力を残したまま
 サイズを変えます。クライアントは同じ `wl_output` で新しいモードを受け取り、その上の
 レイヤーサーフェスは新しいサイズで configure され、ウィンドウもそのまま残ります。
-今と同じサイズへの変更では何も起きません。
+作成時とサイズ変更時は、`refreshMilliHz` でリフレッシュレートを指定できます。
+作成時の既定値は 60,000 mHz（60 Hz）です。サイズ変更時に省略すると現在の値を維持します。
 
 `name` を省くと、使われていない最小の `n` で `HEADLESS-<n>` になります。`scale` は
 初期スケールで、ほかの出力と同じく `configure` で変えられます。Rust の設定では
@@ -410,8 +411,7 @@ COMPOSITOR.output.remove(name);
   `configure` が配置します。指定がなければ、接続中の出力の右、y 0 に、作った順に
   並びます。
 - ポインターは実際の画面と同じように移動できます。
-- スクリーンショットや画面共有（`grim -o`、画面共有ポータル）が使えます。描画は
-  60 Hz で、それらとその出力上のクライアントのためだけに行われます。
+- スクリーンショットや画面共有（`grim -o`、画面共有ポータル）が使えます。
 
 ヘッドレス出力は TTY セッションでのみ使え、ネスト実行にはありません。削除するか
 コンポジターが終了するまで残り、設定の再読み込みでも消えません。起動時に作る

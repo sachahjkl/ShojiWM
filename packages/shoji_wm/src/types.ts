@@ -1521,6 +1521,8 @@ export interface HeadlessOutputSize {
   width: number;
   /** Height in pixels. / 高さ（ピクセル）。 */
   height: number;
+  /** Refresh rate in millihertz. Omit it to keep the current rate. */
+  refreshMilliHz?: number;
 }
 
 /** Options of `COMPOSITOR.output.create`. / `COMPOSITOR.output.create` のオプション。 */
@@ -1534,6 +1536,8 @@ export interface HeadlessOutputOptions {
   width: number;
   /** Height in pixels. / 高さ（ピクセル）。 */
   height: number;
+  /** Refresh rate in millihertz. Defaults to 60,000. */
+  refreshMilliHz?: number;
   /**
    * The scale it starts with; the display configuration can change it.
    * 初期スケール。ディスプレイ設定で変更できます。
@@ -1914,7 +1918,7 @@ export interface OutputController {
    */
   create(options: HeadlessOutputOptions): string;
   /**
-   * Gives an output `create` made another size in pixels. It keeps its
+   * Changes the size and optional refresh rate of a headless output. It keeps its
    * wl_output, so clients and the layer surfaces and windows on it stay.
    * `create` で作った出力のサイズ（ピクセル）を変更します。wl_output はそのまま
    * なので、クライアントや出力上のレイヤーサーフェス、ウィンドウはそのまま残ります。

@@ -394,14 +394,16 @@ returns its name; `COMPOSITOR.output.remove` takes it away again.
 ```ts
 const name = COMPOSITOR.output.create({width: 1280, height: 720}); // 'HEADLESS-1'
 COMPOSITOR.output.create({name: 'stream', width: 1920, height: 1080, scale: 1.5});
-COMPOSITOR.output.resize(name, {width: 1920, height: 1080});
+COMPOSITOR.output.resize(name, {width: 1920, height: 1080, refreshMilliHz: 75000});
 COMPOSITOR.output.remove(name);
 ```
 
-`COMPOSITOR.output.resize` gives it another size in place (`resize(name, 1920,
-1080)` in Rust): clients keep its `wl_output` and get the new mode, layer
-surfaces on it are configured to the new size, and windows stay. Resizing to
-the size it has does nothing.
+`COMPOSITOR.output.resize` changes the size and optional refresh rate in place.
+Clients keep the same `wl_output`. Layer surfaces adapt to the new size, and
+windows stay on the output. In Rust, use `resize(name, 1920, 1080)` to change the size.
+In TypeScript, use `refreshMilliHz` to
+set the rate when creating or resizing a headless output. Creation defaults to
+60,000 mHz (60 Hz). Resizing without a rate keeps the current rate.
 
 Without a `name` it is `HEADLESS-<n>`, the lowest `n` not in use. `scale` is the
 scale it starts with; `configure` can set a different one like for any output.
@@ -416,14 +418,44 @@ From then on it is an ordinary output that nobody looks at:
   output change, so `configure` places it. Unless told otherwise it goes right
   of the connected outputs at y 0, in the order the headless outputs were made.
 - The pointer crosses onto it like onto a real screen.
-- Screenshots and screencasts of it work (`grim -o`, the screencast portal). It
-  renders at 60 Hz, only for those and for the clients on it.
+- Screenshots and screencasts of it work (`grim -o`, the screencast portal).
 
-Headless outputs need a TTY session; nested sessions have none. They last until
-removed or until the compositor exits, across config reloads too. A config that
+Headless outputs need a TTY session; nested sessions have none. Outputs created
+by the config last until removed or until the compositor exits. A config that
 makes one at startup should give it a `name`, so a reload finds it instead of
 making a second one: creating an output whose name is taken fails with a
 warning in the log.
+
+### Temporary virtual outputs from the command line
+
+Run this command inside an active ShojiWM TTY session. Use 1 to 16,384 pixels per
+dimension and 1,000 to 1,000,000 mHz for refresh. Use a unique name with up to
+64 ASCII letters, digits, or hyphens.
+If you run the command from outside the session, set `SHOJIWM_SOCKET` to the
+running session's control socket path.
+
+```sh
+shoji_wm --virtual-output NAME WIDTH HEIGHT REFRESH_MHZ [-- COMMAND ARG...]
+```
+
+- **Transient virtual monitor.** Run `shoji_wm --virtual-output VIRTUAL-1 1920 1080 60000`.
+  Wait for `Ready: VIRTUAL-1` before using the output. Press Ctrl+C to remove it.
+- **Screen sharing.** Run `shoji_wm --virtual-output VIRTUAL-SHARE 1280 720 30000`.
+  Select `VIRTUAL-SHARE` in the screen picker. End the command after sharing.
+- **Remote desktop.** Pass the remote desktop command after `--` to keep the
+  output for that command's lifetime. Run the command in the foreground.
+  Configure it to capture the output named in its `SHOJIWM_OUTPUT` environment variable.
+
+For example, this command prints the selected output and waits for Enter:
+
+```sh
+shoji_wm --virtual-output VIRTUAL-REMOTE 1920 1080 60000 -- \
+  sh -c 'printf "%s\n" "$SHOJIWM_OUTPUT"; read -r line'
+```
+
+ShojiWM removes the output when the command exits and returns the command's
+exit status. If the compositor disconnects, the CLI stops the command and
+reports an error.
 
 ## Night light (gamma)
 

@@ -76,6 +76,7 @@ pub mod state;
 pub mod toplevel_drag;
 pub mod virtual_input;
 pub mod virtual_keyboard;
+mod virtual_output_cli;
 pub mod window_decoration;
 pub mod wlr_foreign_toplevel;
 pub mod workspace_manager;
@@ -102,6 +103,20 @@ pub fn run(launcher: impl RuntimeLauncher + 'static) -> ExitCode {
     // Both before any thread starts.
     gpu_priority::init();
     gpu_priority::restore_saved_environment();
+
+    let mut command_line = std::env::args_os().skip(1);
+    if command_line
+        .next()
+        .is_some_and(|option| option == "--virtual-output")
+    {
+        return match virtual_output_cli::run(&command_line.collect::<Vec<_>>()) {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let args = CommonArgs::from_env(launcher.extra_args());
     if args.help {

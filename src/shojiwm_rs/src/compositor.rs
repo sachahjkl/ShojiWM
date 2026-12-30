@@ -1177,6 +1177,7 @@ impl OutputController {
                 width: options.width,
                 height: options.height,
                 scale: options.scale,
+                refresh: None,
             },
         ));
         name
@@ -1191,6 +1192,7 @@ impl OutputController {
                 name: name.to_string(),
                 width,
                 height,
+                refresh: None,
             },
         ));
     }

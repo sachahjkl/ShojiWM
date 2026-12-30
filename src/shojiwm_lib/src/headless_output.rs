@@ -1,5 +1,5 @@
-//! Outputs with no connector behind them, made, resized and removed by the
-//! config (`COMPOSITOR.output.create` / `resize` / `remove`).
+//! Outputs with no connector behind them, managed by the config
+//! (`COMPOSITOR.output.create` / `resize` / `remove`) or the control socket.
 //!
 //! Once made, a headless output is an ordinary output: it has wl_output and
 //! xdg-output globals, layer surfaces and windows can go on it, it is in the
@@ -20,6 +20,8 @@ use crate::state::ShojiWM;
 const REFRESH: i32 = 60_000;
 /// Largest width or height of a headless output, in pixels.
 const MAX_SIZE: i32 = 16_384;
+const MIN_REFRESH: i32 = 1_000;
+const MAX_REFRESH: i32 = 1_000_000;
 
 /// A headless output change requested by the config runtime.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +31,7 @@ pub enum RuntimeHeadlessOutputRequest {
         width: i32,
         height: i32,
         scale: Option<f64>,
+        refresh: Option<i32>,
     },
     Remove {
         name: String,
@@ -37,6 +40,7 @@ pub enum RuntimeHeadlessOutputRequest {
         name: String,
         width: i32,
         height: i32,
+        refresh: Option<i32>,
     },
 }
 
@@ -48,13 +52,23 @@ impl ShojiWM {
                 width,
                 height,
                 scale,
-            } => self.create_headless_output(name, *width, *height, *scale),
+                refresh,
+            } => self
+                .create_headless_output_with_refresh(
+                    name,
+                    *width,
+                    *height,
+                    refresh.unwrap_or(REFRESH),
+                    *scale,
+                )
+                .map(|_| ()),
             RuntimeHeadlessOutputRequest::Remove { name } => self.remove_headless_output(name),
             RuntimeHeadlessOutputRequest::Resize {
                 name,
                 width,
                 height,
-            } => self.resize_headless_output(name, *width, *height),
+                refresh,
+            } => self.resize_headless_output_mode(name, *width, *height, *refresh),
         };
         if let Err(error) = result {
             warn!(?request, %error, "headless output request failed");
@@ -76,17 +90,25 @@ impl ShojiWM {
         height: i32,
         scale: Option<f64>,
     ) -> Result<(), String> {
+        self.create_headless_output_with_refresh(name, width, height, REFRESH, scale)
+            .map(|_| ())
+    }
+
+    pub(crate) fn create_headless_output_with_refresh(
+        &mut self,
+        name: &str,
+        width: i32,
+        height: i32,
+        refresh: i32,
+        scale: Option<f64>,
+    ) -> Result<Output, String> {
         if self.winit_backend.is_some() {
             return Err("a nested session has no headless outputs".into());
         }
         if name.is_empty() {
             return Err("a headless output needs a name".into());
         }
-        if !(1..=MAX_SIZE).contains(&width) || !(1..=MAX_SIZE).contains(&height) {
-            return Err(format!(
-                "a headless output is 1 to {MAX_SIZE} pixels wide and high, not {width}x{height}"
-            ));
-        }
+        check_mode(width, height, refresh)?;
         if let Some(scale) = scale
             && !(scale.is_finite() && scale > 0.0)
         {
@@ -112,7 +134,7 @@ impl ShojiWM {
         );
         let mode = Mode {
             size: (width, height).into(),
-            refresh: REFRESH,
+            refresh,
         };
         output.set_preferred(mode);
         output.change_current_state(
@@ -134,24 +156,39 @@ impl ShojiWM {
             output = name,
             width,
             height,
+            refresh,
             ?scale,
             "created headless output"
         );
         self.apply_runtime_display_configuration();
         self.notify_runtime_outputs_changed();
         self.schedule_redraw();
-        Ok(())
+        Ok(output)
     }
 
     pub fn remove_headless_output(&mut self, name: &str) -> Result<(), String> {
         let Some(index) = self.headless_output_index(name) else {
             return Err(format!("{name} is not a headless output"));
         };
+        self.remove_headless_output_at(index);
+        Ok(())
+    }
+
+    pub(crate) fn remove_headless_output_instance(&mut self, output: &Output) {
+        if let Some(index) = self
+            .headless_outputs
+            .iter()
+            .position(|entry| entry == output)
+        {
+            self.remove_headless_output_at(index);
+        }
+    }
+
+    fn remove_headless_output_at(&mut self, index: usize) {
         let output = self.headless_outputs.remove(index);
         crate::backend::tty::detach_headless_output(self, &output);
         crate::backend::tty::forget_output(self, &output);
-        info!(output = name, "removed headless output");
-        Ok(())
+        info!(output = output.name(), "removed headless output");
     }
 
     pub fn resize_headless_output(
@@ -160,25 +197,33 @@ impl ShojiWM {
         width: i32,
         height: i32,
     ) -> Result<(), String> {
+        self.resize_headless_output_mode(name, width, height, None)
+    }
+
+    fn resize_headless_output_mode(
+        &mut self,
+        name: &str,
+        width: i32,
+        height: i32,
+        refresh: Option<i32>,
+    ) -> Result<(), String> {
         let Some(index) = self.headless_output_index(name) else {
             return Err(format!("{name} is not a headless output"));
         };
-        if !(1..=MAX_SIZE).contains(&width) || !(1..=MAX_SIZE).contains(&height) {
-            return Err(format!(
-                "a headless output is 1 to {MAX_SIZE} pixels wide and high, not {width}x{height}"
-            ));
-        }
         let output = self.headless_outputs[index].clone();
+        let previous = output.current_mode();
+        let refresh = refresh.unwrap_or_else(|| previous.map_or(REFRESH, |mode| mode.refresh));
+        check_mode(width, height, refresh)?;
         let mode = Mode {
             size: (width, height).into(),
-            refresh: REFRESH,
+            refresh,
         };
-        let previous = output.current_mode();
         if previous == Some(mode) {
             return Ok(());
         }
         output.set_preferred(mode);
         output.change_current_state(Some(mode), None, None, None);
+        crate::backend::tty::update_headless_output_refresh(self, &output, refresh);
         if let Some(previous) = previous {
             output.delete_mode(previous);
         }
@@ -190,4 +235,18 @@ impl ShojiWM {
         self.schedule_redraw();
         Ok(())
     }
+}
+
+pub(crate) fn check_mode(width: i32, height: i32, refresh: i32) -> Result<(), String> {
+    if !(1..=MAX_SIZE).contains(&width) || !(1..=MAX_SIZE).contains(&height) {
+        return Err(format!(
+            "a headless output is 1 to {MAX_SIZE} pixels wide and high, not {width}x{height}"
+        ));
+    }
+    if !(MIN_REFRESH..=MAX_REFRESH).contains(&refresh) {
+        return Err(format!(
+            "refresh must be {MIN_REFRESH} to {MAX_REFRESH} mHz"
+        ));
+    }
+    Ok(())
 }

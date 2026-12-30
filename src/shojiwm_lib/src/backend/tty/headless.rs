@@ -14,7 +14,7 @@ use smithay::{
         renderer::{ImportDma, damage::OutputDamageTracker},
     },
     desktop::utils::OutputPresentationFeedback,
-    output::{Mode, Output},
+    output::{Mode, Output, WeakOutput},
     reexports::{
         calloop::{
             LoopHandle,
@@ -43,6 +43,7 @@ pub(super) struct HeadlessTarget {
     in_flight: Option<OutputPresentationFeedback>,
     /// Bumped by every queued frame, so a stale timer does nothing.
     generation: u64,
+    output: WeakOutput,
     frame_duration: Duration,
     node: DrmNode,
     crtc: crtc::Handle,
@@ -84,13 +85,18 @@ impl HeadlessTarget {
         self.in_flight = Some(feedback);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        let output = self.output.clone();
         let (node, crtc) = (self.node, self.crtc);
         let timer = Timer::from_duration(self.frame_duration);
         let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            let Some(output) = output.upgrade() else {
+                return TimeoutAction::Drop;
+            };
             let current = state
                 .tty_backends
                 .get(&node)
                 .and_then(|backend| backend.surfaces.get(&crtc))
+                .filter(|surface| surface.output == output)
                 .and_then(|surface| match &surface.target {
                     SurfaceTarget::Headless(headless) => Some(headless.generation),
                     SurfaceTarget::Drm(_) => None,
@@ -132,7 +138,7 @@ pub(crate) fn attach_headless_output(
     let mode = output
         .current_mode()
         .ok_or("a headless output needs a mode")?;
-    let frame_duration = Duration::from_secs_f64(1_000f64 / mode.refresh as f64);
+    let frame_duration = frame_duration(mode.refresh);
     let loop_handle = state.loop_handle.clone();
     let backend = state.tty_backends.get_mut(&node).unwrap();
     let crtc = (FIRST_HEADLESS_CRTC..u32::MAX)
@@ -146,6 +152,7 @@ pub(crate) fn attach_headless_output(
         tracked: None,
         in_flight: None,
         generation: 0,
+        output: output.downgrade(),
         frame_duration,
         node,
         crtc,
@@ -167,6 +174,26 @@ pub(crate) fn attach_headless_output(
     backend.surfaces.insert(crtc, surface);
     announce_output_icc_profiles(state);
     Ok(())
+}
+
+pub(crate) fn update_headless_output_refresh(state: &mut ShojiWM, output: &Output, refresh: i32) {
+    let duration = frame_duration(refresh);
+    for backend in state.tty_backends.values_mut() {
+        for surface in backend
+            .surfaces
+            .values_mut()
+            .filter(|surface| surface.output == *output)
+        {
+            if let SurfaceTarget::Headless(headless) = &mut surface.target {
+                headless.frame_duration = duration;
+                surface.frame_duration = duration;
+            }
+        }
+    }
+}
+
+fn frame_duration(refresh: i32) -> Duration {
+    Duration::from_secs_f64(1_000f64 / f64::from(refresh))
 }
 
 /// Take `output` out of the render loop.

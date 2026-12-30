@@ -58,3 +58,5 @@ Each fix has a separate branch so upstream can review and merge it independently
   use the platform database on the worker.
 
 ## File Index
+
+- [Output leases](output-leases.md): How a control connection owns a headless output.

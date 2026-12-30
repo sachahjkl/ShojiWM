@@ -206,7 +206,7 @@ pub fn help_text(binary: &str, runtime_name: &str, extra_args: &[ArgSpec]) -> St
         .unwrap_or(0);
 
     let mut text = format!(
-        "ShojiWM ({runtime_name} config runtime)\n\nUsage: {binary} [OPTIONS]\n\nOptions:\n"
+        "ShojiWM ({runtime_name} config runtime)\n\nUsage: {binary} [OPTIONS]\n       {binary} --virtual-output NAME WIDTH HEIGHT REFRESH_MHZ [-- COMMAND ARG...]\n\nOptions:\n"
     );
     for (option, help) in COMMON_HELP {
         text.push_str(&format!("  {option:width$}  {help}\n"));
@@ -217,6 +217,9 @@ pub fn help_text(binary: &str, runtime_name: &str, extra_args: &[ArgSpec]) -> St
             text.push_str(&format!("  {option:width$}  {help}\n"));
         }
     }
+    text.push_str(&format!(
+        "\nVirtual outputs:\n  Hold the output until interrupted or until COMMAND exits.\n  Width and height are in pixels. Refresh is in millihertz.\n  COMMAND receives the output name in SHOJIWM_OUTPUT.\n\n  Example: {binary} --virtual-output VIRTUAL-1 1920 1080 60000\n"
+    ));
     text
 }
 

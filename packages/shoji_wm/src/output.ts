@@ -344,6 +344,7 @@ type NativeHeadlessOutput = (
   width: number,
   height: number,
   scale: number,
+  refreshMilliHz: number,
 ) => void;
 
 function nativeHeadlessOutput(): NativeHeadlessOutput | undefined {
@@ -354,22 +355,32 @@ function nativeHeadlessOutput(): NativeHeadlessOutput | undefined {
 /** Names given to headless outputs that the output state may not show yet. */
 const createdHeadlessOutputs = new Set<string>();
 
-function checkHeadlessOutputSize(width: number, height: number): void {
+function checkHeadlessOutputMode(
+  width: number,
+  height: number,
+  refreshMilliHz?: number,
+): void {
   for (const [field, value] of [
     ["width", width],
     ["height", height],
   ] as const) {
-    if (!Number.isInteger(value) || value < 1) {
+    if (!Number.isInteger(value) || value < 1 || value > 16384) {
       throw new TypeError(
-        `headless output ${field} must be a positive integer, got ${String(value)}`,
+        `headless output ${field} must be an integer from 1 to 16384, got ${String(value)}`,
       );
     }
+  }
+  if (
+    refreshMilliHz !== undefined &&
+    (!Number.isInteger(refreshMilliHz) || refreshMilliHz < 1000 || refreshMilliHz > 1000000)
+  ) {
+    throw new TypeError("headless output refresh must be 1000 to 1000000 mHz");
   }
 }
 
 export function createHeadlessOutput(options: HeadlessOutputOptions): string {
-  const { width, height, scale } = options;
-  checkHeadlessOutputSize(width, height);
+  const { width, height, scale, refreshMilliHz } = options;
+  checkHeadlessOutputMode(width, height, refreshMilliHz);
   if (scale !== undefined && !(Number.isFinite(scale) && scale > 0)) {
     throw new TypeError(
       `headless output scale must be a positive number, got ${String(scale)}`,
@@ -387,7 +398,7 @@ export function createHeadlessOutput(options: HeadlessOutputOptions): string {
     name = `HEADLESS-${n}`;
   }
   createdHeadlessOutputs.add(name);
-  nativeHeadlessOutput()?.("create", name, width, height, scale ?? 0);
+  nativeHeadlessOutput()?.("create", name, width, height, scale ?? 0, refreshMilliHz ?? 0);
   return name;
 }
 
@@ -395,13 +406,14 @@ export function resizeHeadlessOutput(
   outputName: string,
   size: HeadlessOutputSize,
 ): void {
-  checkHeadlessOutputSize(size.width, size.height);
-  nativeHeadlessOutput()?.("resize", outputName, size.width, size.height, 0);
+  const { width, height, refreshMilliHz } = size;
+  checkHeadlessOutputMode(width, height, refreshMilliHz);
+  nativeHeadlessOutput()?.("resize", outputName, width, height, 0, refreshMilliHz ?? 0);
 }
 
 export function removeHeadlessOutput(outputName: string): void {
   createdHeadlessOutputs.delete(outputName);
-  nativeHeadlessOutput()?.("remove", outputName, 0, 0, 0);
+  nativeHeadlessOutput()?.("remove", outputName, 0, 0, 0, 0);
 }
 
 type NativeClearColor = (r: number, g: number, b: number, a: number) => void;
