@@ -856,38 +856,18 @@ pub(crate) fn is_committed_fullscreen(window: &smithay::desktop::Window) -> bool
     })
 }
 
-/// An X11 window (from the Xwayland bridge) whose geometry covers the whole
-/// output. X11 games and players often go "borderless fullscreen" this way,
-/// without `_NET_WM_STATE_FULLSCREEN`; KWin and Mutter treat such a window
-/// as fullscreen too. Wayland clients have `set_fullscreen` and are not
-/// guessed about.
-fn is_legacy_fullscreen(
-    space: &smithay::desktop::Space<smithay::desktop::Window>,
-    window: &smithay::desktop::Window,
-    output_geo: smithay::utils::Rectangle<i32, Logical>,
-) -> bool {
-    let from_xwayland = window
-        .toplevel()
-        .and_then(|toplevel| toplevel.wl_surface().client())
-        .and_then(|client| {
-            client
-                .get_data::<crate::state::ClientState>()
-                .map(|data| data.xwayland_refresh_override)
-        })
-        .unwrap_or(false);
-    from_xwayland
-        && space
-            .element_geometry(window)
-            .is_some_and(|geometry| geometry.intersection(output_geo) == Some(output_geo))
-}
-
 /// The fullscreen window that stacks above the Top layers of `output`: the
-/// topmost window there, once it committed the Fullscreen state or when it
-/// is an X11 window that covers the output ([`is_legacy_fullscreen`]).
-/// Rendering and hit testing both follow it, so the bar is never drawn over
-/// a window that takes its clicks. A Fullscreen window does not need to
-/// cover the output or to be still: that is only asked of the fast path
-/// ([`fullscreen_scanout_window`]).
+/// topmost window there, once it committed the Fullscreen state. Rendering
+/// and hit testing both follow it, so the bar is never drawn over a window
+/// that takes its clicks. The window does not need to cover the output or to
+/// be still: that is only asked of the fast path
+/// ([`fullscreen_scanout_window`]), and the bar shows where the window leaves
+/// it uncovered.
+///
+/// A window that covers the output without the state is not guessed to be
+/// fullscreen, X11 ones included: the config lays windows out, so it may just
+/// as well be maximized, and it must hear of a fullscreen window through a
+/// request to give it the stacking, the bare frame and the fast path.
 pub(crate) fn fullscreen_window_above_top<'a>(
     space: &smithay::desktop::Space<smithay::desktop::Window>,
     window_decorations: &std::collections::HashMap<
@@ -905,9 +885,7 @@ pub(crate) fn fullscreen_window_above_top<'a>(
         output_name,
         output_geo,
     )
-    .filter(|window| {
-        is_committed_fullscreen(window) || is_legacy_fullscreen(space, window, output_geo)
-    })
+    .filter(|window| is_committed_fullscreen(window))
 }
 
 /// Detects the window that should take the fullscreen fast path on this
@@ -1301,6 +1279,8 @@ struct SurfaceData {
     /// soon as it is committed, but no sooner than a refresh period after the previous one
     /// (see [`commit_deadline`]).
     vrr: bool,
+    /// The connector reports `vrr_capable`: the monitor takes a variable refresh rate.
+    vrr_capable: bool,
     /// A rendered frame held back until the commit deadline (see
     /// [`DeferredSubmit`]). While this is `Some`, `frame_pending` and
     /// `WaitingForVBlank` are already set as if the frame had been committed,
@@ -2214,6 +2194,7 @@ impl SurfaceData {
             cursor_margin_window_commits: 0,
             cursor_margin_window_misses: 0,
             vrr: false,
+            vrr_capable: false,
             deferred_submit: None,
             deferred_submit_generation: 0,
             ahead_submit: None,
@@ -2246,7 +2227,9 @@ struct SentDmabufFeedback(std::cell::RefCell<Option<DmabufFeedback>>);
 
 /// Sends each surface of a tree whose primary scan-out output is `output` the feedback `select`
 /// picks, unless it is the one it was sent last. A surface on two outputs gets the feedback of
-/// its primary one only, as smithay's own walk filters it; else the two would take turns. smithay's `SurfaceDmabufFeedbackState::set_feedback` compares the format tables
+/// its primary one only, as smithay's own walk filters it; else the two would take turns.
+///
+/// smithay's `SurfaceDmabufFeedbackState::set_feedback` compares the format tables
 /// whenever the feedback is another `Arc`, and keeps its old one when they are equal: given an
 /// equal feedback on every frame, it compared the tables on every frame (about a tenth of the
 /// compositor's CPU, bea4dev/ShojiWM#185). The feedback kept here is the one just picked, so
@@ -2861,6 +2844,138 @@ fn driver_load_error(path: &Path, step: &str, error: &dyn std::fmt::Display) -> 
     ))
 }
 
+/// Scanout formats for an output showing the 8-bit composite as it is. Intel's
+/// framebuffer compression (i915 FBC), which saves memory bandwidth and power,
+/// runs only on 8-bit formats without alpha, hence XRGB8888 first.
+const SCANOUT_FORMATS_8BIT: [Format; 2] = [Format::Xrgb8888, Format::Argb8888];
+/// Scanout formats for an output whose picture goes through the encode pass
+/// (`hdr_pipeline`): the PQ curve bands visibly at 8 bits, and so does the
+/// reshaping by an ICC profile's LUT.
+const SCANOUT_FORMATS_10BIT: [Format; 2] = [Format::Abgr2101010, Format::Argb2101010];
+
+/// `SHOJI_FORCE_10BIT`: scan out every output at 10 bits, as before 8-bit
+/// scanout was preferred.
+fn force_10bit_scanout() -> bool {
+    crate::env_flag!("SHOJI_FORCE_10BIT")
+}
+
+/// Whether `output_name` needs a 10-bit scanout buffer: it runs HDR10 or has a
+/// monitor ICC profile, the same test the render path uses to engage the
+/// encode pass.
+fn output_wants_10bit_scanout(state: &ShojiWM, output_name: &str) -> bool {
+    force_10bit_scanout()
+        || state.output_icc.contains_key(output_name)
+        || state
+            .output_color
+            .get(output_name)
+            .is_some_and(|color| matches!(color.mode, crate::color::OutputColorMode::Hdr10 { .. }))
+}
+
+/// Give each DRM output the scanout depth its color pipeline needs. The
+/// swapchain format is fixed when the output is created, which is before the
+/// config says whether it runs HDR or has a profile, and both change at runtime
+/// without recreating the output; so the format is switched here, through
+/// smithay's `set_format`. The new swapchain has no history, so the next frame
+/// is drawn in full. A switch the driver refuses keeps the current format.
+/// Returns whether any output changed format.
+fn sync_output_scanout_formats(state: &mut ShojiWM) -> bool {
+    let mut wanted = Vec::new();
+    for (&node, backend) in &state.tty_backends {
+        for (&crtc, surface) in &backend.surfaces {
+            if matches!(surface.target, SurfaceTarget::Drm(_)) {
+                let name = surface.output.name();
+                wanted.push((node, crtc, output_wants_10bit_scanout(state, &name), name));
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (node, crtc, ten_bit, output_name) in wanted {
+        let Some(backend) = state.tty_backends.get(&node) else {
+            continue;
+        };
+        let Some(SurfaceTarget::Drm(drm_output)) =
+            backend.surfaces.get(&crtc).map(|surface| &surface.target)
+        else {
+            continue;
+        };
+        let candidates = if ten_bit {
+            SCANOUT_FORMATS_10BIT
+        } else {
+            SCANOUT_FORMATS_8BIT
+        };
+        let current = drm_output.format();
+        if candidates.contains(&current) {
+            continue;
+        }
+        let render_formats = backend.renderer.egl_context().dmabuf_render_formats();
+        let switched = drm_output.with_compositor(|compositor| {
+            // An output smithay could only bring up with implicit modifiers
+            // stays on them.
+            let implicit_only = compositor
+                .modifiers()
+                .iter()
+                .all(|modifier| *modifier == smithay::backend::allocator::Modifier::Invalid);
+            let mut errors = Vec::new();
+            for code in candidates {
+                let modifiers = render_formats
+                    .iter()
+                    .filter(|format| format.code == code)
+                    .map(|format| format.modifier)
+                    .filter(|modifier| {
+                        !implicit_only
+                            || *modifier == smithay::backend::allocator::Modifier::Invalid
+                    })
+                    .collect::<Vec<_>>();
+                if modifiers.is_empty() {
+                    continue;
+                }
+                let allocator = GbmAllocator::new(
+                    backend.gbm.clone(),
+                    BufferObjectFlags::RENDERING | BufferObjectFlags::SCANOUT,
+                );
+                match compositor.set_format(allocator, code, modifiers) {
+                    Ok(()) => {
+                        // Makes the next frame a full one even without damage,
+                        // so the new buffers reach the screen right away.
+                        if let Err(error) = compositor.reset_state() {
+                            warn!(
+                                ?error,
+                                "failed to reset drm surface state after a format switch"
+                            );
+                        }
+                        return Ok(code);
+                    }
+                    Err(error) => errors.push(format!("{code:?}: {error}")),
+                }
+            }
+            Err(errors)
+        });
+        match switched {
+            Ok(format) => {
+                info!(
+                    output = %output_name,
+                    from = ?current,
+                    to = ?format,
+                    "switched scanout format for the output's color pipeline"
+                );
+                changed = true;
+            }
+            Err(errors) => warn!(
+                output = %output_name,
+                current = ?current,
+                ten_bit,
+                ?errors,
+                "could not switch the scanout format; keeping the current one"
+            ),
+        }
+    }
+    if changed {
+        state.schedule_redraw();
+    }
+    changed
+}
+
 pub fn device_added(
     state: &mut ShojiWM,
     loop_handle: &LoopHandle<'_, ShojiWM>,
@@ -3034,7 +3149,14 @@ pub fn device_added(
         allocator,
         exporter,
         Some(gbm.clone()),
-        [Format::Abgr2101010, Format::Argb2101010, Format::Argb8888],
+        // Outputs start 8-bit: whether one runs HDR or has an ICC profile is only
+        // known once the config is in, and `sync_output_scanout_formats` then
+        // switches those to 10 bits.
+        if force_10bit_scanout() {
+            [SCANOUT_FORMATS_10BIT, SCANOUT_FORMATS_8BIT].concat()
+        } else {
+            [SCANOUT_FORMATS_8BIT, SCANOUT_FORMATS_10BIT].concat()
+        },
         render_formats,
     );
 
@@ -3661,7 +3783,9 @@ fn collect_client_buffers_for_hold(
             window.with_surfaces(|_, states| hold(states));
         }
     }
-    for layer in layer_map_for_output(output).layers() {
+    // A mirror shows the layers of its source.
+    let layer_output = crate::output_mirror::content_output(output);
+    for layer in layer_map_for_output(&layer_output).layers() {
         layer.with_surfaces(|_, states| hold(states));
     }
     // The same test `render_surface` uses before drawing a client cursor; nothing is dispatched
@@ -4943,7 +5067,8 @@ fn finish_processed_outputs(state: &mut ShojiWM, processed_outputs: &[String]) {
             std::collections::HashMap::new();
         for output in state.space.outputs() {
             let output_name = output.name();
-            let map = smithay::desktop::layer_map_for_output(output);
+            let layer_output = crate::output_mirror::content_output(output);
+            let map = smithay::desktop::layer_map_for_output(&layer_output);
             for layer in map
                 .layers()
                 .filter(|layer| crate::backend::window::layer_surface_is_mapped(layer))
@@ -9504,7 +9629,8 @@ fn layer_surface_logical_rect(
     output: &Output,
     layer_surface: &smithay::desktop::LayerSurface,
 ) -> Option<crate::ssd::LogicalRect> {
-    let map = layer_map_for_output(output);
+    let layer_output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&layer_output);
     let geometry = map.layer_geometry(layer_surface)?;
     let output_location = output.current_location();
     Some(crate::ssd::LogicalRect::new(
@@ -9769,7 +9895,8 @@ fn layer_popup_scene_elements(
     output: &Output,
     output_geo: smithay::utils::Rectangle<i32, Logical>,
     scale: smithay::utils::Scale<f64>,
-    overlay_only: bool,
+    // Front to back, like the elements.
+    kinds: &[crate::backend::composition::LayerKind],
     configured_popup_effects: &std::collections::HashMap<String, crate::ssd::WindowEffectConfig>,
     surface_policies: &std::collections::HashMap<String, crate::ssd::SurfacePolicy>,
     popup_effect_cache: &mut std::collections::HashMap<
@@ -9782,7 +9909,8 @@ fn layer_popup_scene_elements(
     >,
     configured_background_effect: Option<&crate::ssd::BackgroundEffectConfig>,
 ) -> Vec<TtyRenderElements> {
-    crate::backend::window::layer_surfaces_for_popup_pass(output, overlay_only)
+    let kinds: Vec<_> = kinds.iter().map(|kind| kind.wlr()).collect();
+    crate::backend::window::layer_surfaces_on(output, &kinds)
         .into_iter()
         .flat_map(|layer_surface| {
             composed_popup_scene_elements(
@@ -10906,7 +11034,8 @@ fn protocol_background_effect_rects_for_layer(
     let Some(region) = blur_region else {
         return Vec::new();
     };
-    let map = layer_map_for_output(output);
+    let layer_output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&layer_output);
     let Some(layer_geo) = map.layer_geometry(layer_surface) else {
         return Vec::new();
     };
@@ -11048,7 +11177,8 @@ fn hash_layer_scene_contributors(
     layers: &[smithay::desktop::LayerSurface],
     effect_rect: crate::ssd::LogicalRect,
 ) {
-    let map = layer_map_for_output(output);
+    let layer_output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&layer_output);
     let output_loc = output.current_location();
     for layer in layers {
         let Some(geo) = map.layer_geometry(layer) else {
@@ -12264,7 +12394,8 @@ fn upper_layer_scene_elements(
         crate::backend::shader_effect::WindowEffectElementState,
     >,
 ) -> Result<Vec<TtyRenderElements>, Box<dyn std::error::Error>> {
-    let map = layer_map_for_output(output);
+    let layer_output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&layer_output);
     let upper_layers: Vec<_> = layer_kinds
         .iter()
         .flat_map(|layer| map.layers_on(*layer).rev().cloned())
@@ -12490,7 +12621,9 @@ fn custom_background_framebuffer_effect_elements_for_layer(
                     &scene,
                 )
             }) {
-                Some(texture) => state.set_layer_source(signature, texture),
+                Some(texture) => {
+                    state.set_layer_source(signature, texture, &slot.effect, &scene, scale)
+                }
                 // Nothing to mask with yet (e.g. the first frame after the
                 // layer maps): skip the effect for this frame.
                 None => return Ok(Vec::new()),
@@ -12507,10 +12640,13 @@ fn custom_background_framebuffer_effect_elements_for_layer(
             scale,
             alpha,
         )?
-        .map(|element| {
-            vec![TtyRenderElements::Decoration(
-                decoration::DecorationSceneElements::Backdrop(element),
-            )]
+        .map(|(damage, element)| {
+            vec![
+                TtyRenderElements::Damage(damage),
+                TtyRenderElements::Decoration(decoration::DecorationSceneElements::Backdrop(
+                    element,
+                )),
+            ]
         })
         .unwrap_or_default(),
     )
@@ -13881,8 +14017,10 @@ pub struct PendingConnectorRetry {
 
 /// Bounded, for the same reason `reset_surface_after_commit_failure` is bounded:
 /// a configuration the kernel *always* rejects must not be retried forever.
-/// Eight attempts at half-second spacing covers the post-resume window where
-/// the display engine is still settling, then gives up loudly.
+/// Eight attempts cover the post-resume window where the display engine is
+/// still settling, then give up loudly. They are at least half a second apart;
+/// the maintenance tick that drives them runs about once a second when the
+/// session is idle, so the window is then closer to eight seconds.
 const CONNECTOR_RETRY_MAX_ATTEMPTS: u32 = 8;
 const CONNECTOR_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -14271,7 +14409,7 @@ fn connector_connected(
         supports_async_flip,
         "tty surface async page-flip (tearing) capability"
     );
-    let surface = SurfaceData::new(
+    let mut surface = SurfaceData::new(
         output.clone(),
         SurfaceTarget::Drm(drm_output),
         connector.modes().to_vec(),
@@ -14280,13 +14418,19 @@ fn connector_connected(
         supports_async_flip,
         cross_gpu,
     );
+    surface.vrr_capable = crate::color::drm_metadata::read_vrr_capable(
+        backend.drm_output_manager.device(),
+        &connector,
+    );
     backend.surfaces.insert(crtc, surface);
     debug!(?node, ?crtc, "stored tty surface");
     if let Some(surface) = backend.surfaces.get_mut(&crtc) {
         surface.redraw_state = TtyRedrawState::Queued;
     }
     // An unchanged display config is not sent again on hotplug, so this is
-    // where a profile configured for this output starts applying.
+    // where a profile configured for this output starts applying, and where an
+    // output already known to run HDR gets its 10-bit buffers.
+    sync_output_scanout_formats(state);
     announce_output_icc_profiles(state);
     state.apply_runtime_display_configuration();
     state.notify_runtime_outputs_changed();
@@ -14416,12 +14560,14 @@ pub fn device_changed(
                 connector,
                 crtc: Some(crtc),
             } => {
-                if let Some(surface) = state
-                    .tty_backends
-                    .get_mut(&node)
-                    .and_then(|backend| backend.surfaces.get_mut(&crtc))
+                if let Some(backend) = state.tty_backends.get_mut(&node)
+                    && let Some(surface) = backend.surfaces.get_mut(&crtc)
                 {
                     surface.available_modes = connector.modes().to_vec();
+                    surface.vrr_capable = crate::color::drm_metadata::read_vrr_capable(
+                        backend.drm_output_manager.device(),
+                        &connector,
+                    );
                 }
                 state.apply_runtime_display_configuration();
                 changed = true;
@@ -14502,15 +14648,24 @@ fn reset_surface_after_commit_failure(
         "resetting tty surface after failed atomic commit test"
     );
     connector_disconnected(state, node, crtc, connector.clone());
-    if let Err(err) = connector_connected(state, node, crtc, connector) {
+    if let Err(err) = connector_connected(state, node, crtc, connector.clone()) {
         // Leave this output disconnected rather than killing the session:
-        // other outputs keep working, and a later hotplug event retries.
+        // other outputs keep working. Do not rely on a later hotplug event
+        // to retry: the scanner already holds this connector as connected,
+        // so no rescan will offer it again (the same trap `device_changed`
+        // documents for its connect path). The usual cause here is
+        // transient -- the first post-resume commit runs before DRM master
+        // is fully back and fails with EACCES, which smithay reports as a
+        // test failure -- so hand the connector to the retry queue, which
+        // re-attempts from the maintenance tick, a bounded number of times
+        // (`CONNECTOR_RETRY_MAX_ATTEMPTS`).
         warn!(
             ?node,
             ?crtc,
             ?err,
-            "failed to reconnect output after surface reset",
+            "failed to reconnect output after surface reset; queueing retry",
         );
+        queue_connector_retry(state, node, crtc, connector);
     }
     state.request_full_damage();
     Ok(())
@@ -14566,6 +14721,15 @@ pub fn tty_output_available_mode_clocks(
         }
     }
     None
+}
+
+/// Whether the monitor of `output_name` takes a variable refresh rate.
+pub fn tty_output_vrr_capable(state: &crate::state::ShojiWM, output_name: &str) -> bool {
+    state
+        .tty_backends
+        .values()
+        .flat_map(|backend| backend.surfaces.values())
+        .any(|surface| surface.vrr_capable && surface.output.name() == output_name)
 }
 
 pub fn tty_output_available_modes(
@@ -14789,8 +14953,9 @@ pub fn refresh_tty_output_color_modes(state: &mut crate::state::ShojiWM) -> bool
         // of its colour state.
         state.reapply_gamma();
     }
+    let format_changed = sync_output_scanout_formats(state);
     announce_output_icc_profiles(state);
-    if !changed_outputs.is_empty() || icc_changed {
+    if !changed_outputs.is_empty() || icc_changed || format_changed {
         for output in state.space.outputs() {
             if changed_outputs.contains(&output.name()) {
                 state
@@ -15400,7 +15565,7 @@ struct TtyScene<'a> {
     /// through the normal path.
     fullscreen_stack_window: Option<&'a smithay::desktop::Window>,
     /// The topmost window is fullscreen (`fullscreen_window_above_top`), even
-    /// when it does not own the stack: Top layers stay behind it.
+    /// when it does not own the stack: Top layers go behind it.
     fullscreen_above_top: bool,
     extra_damage: &'a mut crate::backend::damage::PendingDamage,
     newly_ready_initial_focus_window_ids: &'a mut Vec<String>,
@@ -15522,7 +15687,7 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
     fn layer_popups(
         &mut self,
         ctx: &crate::backend::composition::SceneContext,
-        overlay_only: bool,
+        kinds: &[crate::backend::composition::LayerKind],
     ) -> Result<Vec<TtyRenderElements>, Box<dyn std::error::Error>> {
         timescope::scope!("tty layer popup scene");
         Ok(layer_popup_scene_elements(
@@ -15530,7 +15695,7 @@ impl crate::backend::composition::CompositionScene for TtyScene<'_> {
             self.output,
             ctx.output_geo,
             ctx.scale,
-            overlay_only,
+            kinds,
             self.state.configured_popup_effects,
             self.state.configured_popup_surface_policies,
             self.state.popup_effect_cache,

@@ -123,7 +123,10 @@ fn run_winit(
     state.warp_cursor_to_initial_output_center();
     state.warmup_decoration_runtime();
 
-    event_loop.run(None, &mut state, |_| {})?;
+    let mut last_idle_maintenance_at = std::time::Instant::now();
+    event_loop.run(None, &mut state, |state| {
+        winit::after_dispatch(state, &mut last_idle_maintenance_at)
+    })?;
     Ok(())
 }
 

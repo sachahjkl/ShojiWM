@@ -103,12 +103,14 @@ import type {
   EnvUpdateOperation,
   EnvUpdatePayload,
   EnvValue,
+  InputAccelCurve,
   InputAccelProfile,
   InputClickMethod,
   InputConfigDraft,
   InputConfigureContext,
   InputConfigureFactory,
   InputController,
+  InputCustomAccel,
   InputDeviceConfig,
   InputDeviceInfo,
   InputDeviceKindFlags,
@@ -230,6 +232,7 @@ import {
 } from "./pointer";
 import { INPUT_CONTROLLER, installInputDeviceChangeEmitter } from "./input";
 import { OUTPUT_CONTROLLER, installOutputChangeEmitter } from "./output";
+import { quitCompositor, reloadConfig } from "./control";
 import { POWER_CONTROLLER } from "./power";
 import { PORTAL_CONTROLLER } from "./portal";
 import { GPU_CONTROLLER } from "./gpu";
@@ -414,6 +417,7 @@ export {
   type GestureSwipePhase,
   type GesturePinchListener,
   type GesturePinchEvent,
+  type ConsumableGesturePinchEvent,
   type OutputChangeEvent,
   type OutputChangeListener,
   type InputDeviceChangeEvent,
@@ -492,6 +496,7 @@ export {
   KEY_BINDING_CONTROLLER,
   beginKeyBindingRegistration,
   commitKeyBindingRegistration,
+  discardBuiltinShortcuts,
   installKeyBridge,
   invokeKeyBinding,
   takePendingKeyBindingConfig,
@@ -689,6 +694,14 @@ export type {
   AutomaticEffectInvalidationPolicyHandle,
   LabelProps,
   ManagedWindowProps,
+  ManagedWindowAnimationEasing,
+  ManagedWindowAnimationMode,
+  ManagedWindowPoint,
+  ManagedWindowPointAnimationOptions,
+  ManagedWindowRect,
+  ManagedWindowRectAnimationOptions,
+  ManagedWindowScalarAnimationOptions,
+  ManagedWindowScheduleAnimationOptions,
   ManagedWindowState,
   ManagedWindowTransform,
   MaybeSignal,
@@ -838,6 +851,7 @@ export type {
   StartupServiceSpec,
   ManagedProcessRestartPolicy,
   ManagedProcessReloadPolicy,
+  BuiltinShortcuts,
   KeyBindingController,
   KeyBindingOptions,
   KeyBindingEventPhase,
@@ -850,12 +864,14 @@ export type {
   CursorTransform,
   HotCorner,
   HotCornerOptions,
+  InputAccelCurve,
   InputAccelProfile,
   InputClickMethod,
   InputConfigDraft,
   InputConfigureContext,
   InputConfigureFactory,
   InputController,
+  InputCustomAccel,
   InputDeviceConfig,
   InputDeviceInfo,
   InputDeviceKindFlags,
@@ -1223,6 +1239,8 @@ function createCompositorDefinition(): CompositorDefinition {
     onDisable(listener) {
       return this.event.onDisable(listener);
     },
+    quit: quitCompositor,
+    reload: reloadConfig,
     preload: PRELOAD_CONTROLLER,
     get effect(): import("./types").CompositorEffectController {
       return effects;

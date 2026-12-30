@@ -1076,6 +1076,13 @@ pub struct CachedDecorationBuffer {
     pub paint: super::paint::PaintItem,
 }
 
+/// Where the config opens a window, worked out before its first configure.
+pub(crate) struct InitialManagedPlacement {
+    pub client_rect: LogicalRect,
+    /// The config's `visibleOutputs`: the window is only shown on these.
+    pub visible_outputs: Option<Vec<String>>,
+}
+
 impl ShojiWM {
     fn decoration_layout_scale_for_window(&self, window: &Window) -> f64 {
         let visible_outputs = self.visible_outputs_for_window(window);
@@ -1084,10 +1091,6 @@ impl ShojiWM {
             .get(window)
             .map(|decoration| decoration.layout.root.rect);
         self.layout_scale_for_rect_with_visible(rect, visible_outputs.as_deref())
-    }
-
-    fn decoration_layout_scale_for_rect(&self, rect: LogicalRect) -> f64 {
-        self.layout_scale_for_rect_with_visible(Some(rect), None)
     }
 
     fn decoration_raster_scale_for_window(&self, window: &Window) -> f64 {
@@ -1797,10 +1800,10 @@ impl ShojiWM {
         Ok(location)
     }
 
-    pub fn initial_managed_window_client_rect(
+    pub(crate) fn initial_managed_window_placement(
         &mut self,
         snapshot: &WaylandWindowSnapshot,
-    ) -> Result<Option<LogicalRect>, DecorationEvaluationError> {
+    ) -> Result<Option<InitialManagedPlacement>, DecorationEvaluationError> {
         self.sync_runtime_display_state();
         let now_ms = Duration::from(self.clock.now()).as_millis() as u64;
         // Initial configure needs the TS-managed rect before the window's first commit.
@@ -1847,8 +1850,15 @@ impl ShojiWM {
         }
 
         let tree = DecorationTree::new(evaluation.node);
-        let layout_scale = self.decoration_layout_scale_for_rect(desired_root);
-        managed_client_rect_for_root(&tree, desired_root, layout_scale).map(Some)
+        let layout_scale = self.layout_scale_for_rect_with_visible(
+            Some(desired_root),
+            managed.visible_outputs.as_deref(),
+        );
+        let client_rect = managed_client_rect_for_root(&tree, desired_root, layout_scale)?;
+        Ok(Some(InitialManagedPlacement {
+            client_rect,
+            visible_outputs: managed.visible_outputs,
+        }))
     }
 
     pub(crate) fn primary_output_name_for_window(&self, window: &Window) -> Option<String> {
@@ -4505,12 +4515,32 @@ impl ShojiWM {
                     let previous_icon_buffers = closing.decoration.icon_buffers.clone();
                     let mut evaluation = {
                         timescope::scope!("ssd closing runtime evaluate");
-                        self.config_runtime.evaluate_cached_window(
+                        match self.config_runtime.evaluate_cached_window(
                             &window_id,
                             None,
                             now_ms,
                             force_full_cached_reevaluation,
-                        )?
+                        ) {
+                            Ok(evaluation) => evaluation,
+                            // The window is on its way out: end its animation here rather than
+                            // fail the frame for every other window until the watchdog does.
+                            Err(error) => {
+                                warn!(
+                                    window_id,
+                                    ?error,
+                                    "failed to evaluate a closing window; ending its close animation"
+                                );
+                                pending_finalize_close_damage
+                                    .push((window_id.clone(), previous_root));
+                                pending_window_actions.push(crate::ssd::RuntimeWindowAction {
+                                    window_id,
+                                    action: crate::ssd::WaylandWindowAction::FinalizeClose,
+                                    animation: None,
+                                    channel: None,
+                                });
+                                continue;
+                            }
+                        }
                     };
                     pre_advance_actions.extend(std::mem::take(&mut evaluation.actions));
                     if evaluation.managed_window_only {
@@ -5127,6 +5157,14 @@ impl ShojiWM {
         self.async_asset_dirty = false;
         self.sync_taskbar_window_states();
         self.sync_popup_dismissals();
+        // A window torn off by a drag has its frame now: its move starts, and the
+        // config moves it from where it opens windows to the pointer. Follow at
+        // once, so the frame about to be drawn does not show it elsewhere.
+        if self.start_pending_toplevel_drag_move() {
+            return self.refresh_window_decorations_for_output(target_output_name);
+        }
+        // Windows and layers may have changed under a pointer that stays still.
+        self.update_cursor_capture_sessions();
 
         Ok(())
     }
@@ -5142,7 +5180,8 @@ impl ShojiWM {
             return Some((window, hit));
         }
         let output_name = self.output_name_at_point(point);
-        self.windows_top_to_bottom().into_iter().find_map(|window| {
+        let windows = self.hit_test_windows_top_to_bottom();
+        windows.into_iter().find_map(|window| {
             let decoration = self.window_decorations.get(window)?;
             if !output_name.as_deref().map_or_else(
                 || decoration.managed_window_allows_input(),
@@ -5167,11 +5206,13 @@ impl ShojiWM {
         })
     }
 
+    /// The innermost node under `point` with a handler of `kind`.
     pub fn decoration_interaction_target_under(
         &self,
         point: Point<f64, Logical>,
+        kind: super::DecorationInteractionKind,
     ) -> Option<(Window, super::DecorationInteractionTarget)> {
-        let (window, targets) = self.decoration_interaction_targets_under(point)?;
+        let (window, targets) = self.decoration_interaction_targets_under(point, kind)?;
         targets.into_iter().next().map(|target| (window, target))
     }
 
@@ -5194,16 +5235,18 @@ impl ShojiWM {
     pub fn decoration_interaction_targets_under(
         &self,
         point: Point<f64, Logical>,
+        kind: super::DecorationInteractionKind,
     ) -> Option<(Window, Vec<super::DecorationInteractionTarget>)> {
         if let Some(window) = self.ssd_popup_window_under(point) {
             let decoration = self.window_decorations.get(&window)?;
             let targets = decoration
                 .layout
-                .interaction_targets_at_precise(point.x, point.y);
+                .interaction_targets_at_precise(point.x, point.y, kind);
             return Some((window, targets));
         }
         let output_name = self.output_name_at_point(point);
-        self.windows_top_to_bottom().into_iter().find_map(|window| {
+        let windows = self.hit_test_windows_top_to_bottom();
+        windows.into_iter().find_map(|window| {
             let decoration = self.window_decorations.get(window)?;
             if !output_name.as_deref().map_or_else(
                 || decoration.managed_window_allows_input(),
@@ -5227,10 +5270,13 @@ impl ShojiWM {
                 decoration.layout.root.rect,
                 decoration.visual_transform,
             );
-            let targets = decoration
-                .layout
-                .interaction_targets_at_precise(local_point.x, local_point.y);
-            (!targets.is_empty()).then(|| (window.clone(), targets))
+            let targets = decoration.layout.interaction_targets_at_precise(
+                local_point.x,
+                local_point.y,
+                kind,
+            );
+            // Also without a target: this window covers the ones below it.
+            Some((window.clone(), targets))
         })
     }
 

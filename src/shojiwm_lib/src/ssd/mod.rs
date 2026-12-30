@@ -41,7 +41,9 @@ pub(crate) use integration::paint_buffers_for_layout;
 pub use integration::{
     CachedDecorationBuffer, ContentClip, EffectEvaluationCacheEntry, WindowDecorationState,
 };
-pub(crate) use integration::{IconSource, PendingLabelUpdate, StandaloneDecoration};
+pub(crate) use integration::{
+    IconSource, InitialManagedPlacement, PendingLabelUpdate, StandaloneDecoration,
+};
 pub use interaction::DecorationInteractionSnapshot;
 pub use popup::{
     DecorationPart, PopupAlign, PopupCollision, PopupDismissHandlers, PopupDismissReason,
@@ -348,55 +350,45 @@ impl ComputedDecorationTree {
     pub fn interaction_target_at(
         &self,
         point: LogicalPoint,
+        kind: DecorationInteractionKind,
     ) -> Option<DecorationInteractionTarget> {
-        self.interaction_target_at_precise(point.x as f64, point.y as f64)
+        self.interaction_target_at_precise(point.x as f64, point.y as f64, kind)
     }
 
     pub fn interaction_target_at_precise(
         &self,
         x: f64,
         y: f64,
+        kind: DecorationInteractionKind,
     ) -> Option<DecorationInteractionTarget> {
-        self.interaction_targets_at_precise(x, y).into_iter().next()
+        self.interaction_targets_at_precise(x, y, kind)
+            .into_iter()
+            .next()
     }
 
-    /// The nodes with interaction handlers that the pointer at a global
+    /// The nodes with a handler of `kind` that the pointer at a global
     /// logical point is on, innermost first. Outside popups that is the
     /// innermost one only; inside an interactive popup it is every node of
-    /// the chain down to it, the popup's ancestors included (see
+    /// the chain down to it, for hover the popup's ancestors included (see
     /// `ssd::popup`).
     pub fn interaction_targets_at_precise(
         &self,
         x: f64,
         y: f64,
+        kind: DecorationInteractionKind,
     ) -> Vec<DecorationInteractionTarget> {
         let point = self.root.frame.layout_point(x, y);
         match popup::popup_hit(&self.root, point) {
-            Some(hit) => popup::hover_chain(&hit, point)
+            Some(hit) => popup::interaction_chain(&hit, point, kind),
+            None => find_interaction_target(&self.root, point, kind)
                 .into_iter()
-                .filter(|target| target.handlers.has_tracked_handler())
                 .collect(),
-            None => find_interaction_target(
-                &self.root,
-                point,
-                DecorationInteractionHandlers::has_tracked_handler,
-            )
-            .into_iter()
-            .collect(),
         }
     }
 
     fn right_click_handler_at(&self, x: f64, y: f64) -> Option<String> {
-        let point = self.root.frame.layout_point(x, y);
-        match popup::popup_hit(&self.root, point) {
-            Some(hit) => popup::hover_chain(&hit, point)
-                .into_iter()
-                .find_map(|target| target.handlers.right_click),
-            None => find_interaction_target(&self.root, point, |handlers| {
-                handlers.right_click.is_some()
-            })
-            .and_then(|target| target.handlers.right_click),
-        }
+        self.interaction_target_at_precise(x, y, DecorationInteractionKind::RightClick)
+            .and_then(|target| target.handlers.right_click)
     }
 
     /// Whether the decoration itself takes the pointer at a global logical
@@ -764,9 +756,35 @@ pub struct DecorationInteractionHandlers {
     pub popup: Option<Box<popup::PopupHandlers>>,
 }
 
+/// Which handler a pointer event looks for. Each finds its own node, so that
+/// a handler on a node does not hide other kinds of handlers around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecorationInteractionKind {
+    /// `onHoverChange`
+    Hover,
+    /// `onActiveChange`
+    Active,
+    /// `onMiddleClick`
+    MiddleClick,
+    /// `onRightClick`
+    RightClick,
+}
+
 impl DecorationInteractionHandlers {
-    fn has_tracked_handler(&self) -> bool {
-        self.hover_change.is_some() || self.active_change.is_some() || self.middle_click.is_some()
+    fn has(&self, kind: DecorationInteractionKind) -> bool {
+        match kind {
+            DecorationInteractionKind::Hover => self.hover_change.is_some(),
+            DecorationInteractionKind::Active => self.active_change.is_some(),
+            DecorationInteractionKind::MiddleClick => self.middle_click.is_some(),
+            DecorationInteractionKind::RightClick => self.right_click.is_some(),
+        }
+    }
+
+    fn has_any(&self) -> bool {
+        self.hover_change.is_some()
+            || self.active_change.is_some()
+            || self.middle_click.is_some()
+            || self.right_click.is_some()
     }
 }
 
@@ -1228,6 +1246,8 @@ pub struct EffectOptimize {
     /// Whether a shader stage right after a reduced-resolution blur may get the blur's small
     /// texture as `tex` instead of one scaled back up.
     pub low_resolution_input: LowResolutionInput,
+    /// Whether a change in the layer an effect samples redraws only that part of the effect.
+    pub partial_redraw: PartialRedraw,
 }
 
 /// See [`EffectOptimize::low_resolution_input`].
@@ -1242,6 +1262,23 @@ pub enum LowResolutionInput {
 }
 
 impl From<bool> for LowResolutionInput {
+    fn from(allowed: bool) -> Self {
+        if allowed { Self::Always } else { Self::Never }
+    }
+}
+
+/// See [`EffectOptimize::partial_redraw`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PartialRedraw {
+    /// Only where the rest of the effect is known to stay the same.
+    #[default]
+    Auto,
+    /// For any pipeline. What it reads further away than the damage padding is not redrawn.
+    Always,
+    Never,
+}
+
+impl From<bool> for PartialRedraw {
     fn from(allowed: bool) -> Self {
         if allowed { Self::Always } else { Self::Never }
     }
@@ -3538,7 +3575,7 @@ fn find_button_action(node: &ComputedDecorationNode, point: LayoutPoint) -> Opti
 fn find_interaction_target(
     node: &ComputedDecorationNode,
     point: LayoutPoint,
-    matches_handler: fn(&DecorationInteractionHandlers) -> bool,
+    kind: DecorationInteractionKind,
 ) -> Option<DecorationInteractionTarget> {
     if node.style.visible == Some(false) || !node.style.pointer_events_enabled() {
         return None;
@@ -3554,12 +3591,23 @@ fn find_interaction_target(
         .into_iter()
         .filter(|child| !matches!(child.kind, DecorationNodeKind::Popup(_)))
     {
-        if let Some(target) = find_interaction_target(child, point, matches_handler) {
+        if let Some(target) = find_interaction_target(child, point, kind) {
             return Some(target);
         }
     }
 
-    if node.resolved_rect.contains_point(point) && matches_handler(&node.interaction) {
+    // A middle click on the client is the client's (it pastes there), not one
+    // on the nodes that wrap it.
+    let on_wrapped_client = || {
+        kind == DecorationInteractionKind::MiddleClick
+            && node
+                .resolved_window_slot_rect()
+                .is_some_and(|slot| slot.contains_point(point))
+    };
+    if node.resolved_rect.contains_point(point)
+        && node.interaction.has(kind)
+        && !on_wrapped_client()
+    {
         let node_id = node.stable_id.clone()?;
         return Some(DecorationInteractionTarget {
             node_id,
@@ -3570,7 +3618,8 @@ fn find_interaction_target(
     None
 }
 
-/// `find_interaction_target` without the nodes that contain the client slot.
+/// Whether a node with handlers is at `point`, not counting the nodes that
+/// contain the client slot.
 fn has_interaction_target_beside_client(node: &ComputedDecorationNode, point: LayoutPoint) -> bool {
     if node.style.visible == Some(false) || !node.style.pointer_events_enabled() {
         return false;
@@ -3590,7 +3639,7 @@ fn has_interaction_target_beside_client(node: &ComputedDecorationNode, point: La
         return true;
     }
     node.resolved_rect.contains_point(point)
-        && node.interaction.has_tracked_handler()
+        && node.interaction.has_any()
         && node.stable_id.is_some()
         && node.resolved_window_slot_rect().is_none()
 }
@@ -4656,7 +4705,7 @@ mod tests {
             .layout(LogicalRect::new(0, 0, 100, 40))
             .expect("layout should succeed");
         let target = layout
-            .interaction_target_at(LogicalPoint::new(5, 5))
+            .interaction_target_at(LogicalPoint::new(5, 5), DecorationInteractionKind::Hover)
             .expect("interaction target should exist");
 
         assert_eq!(target.node_id, "upper");
@@ -6195,7 +6244,7 @@ mod tests {
         // The frame only wraps the client: it is hovered there, but a hole in
         // the client's input region still falls through.
         let ids = layout
-            .interaction_targets_at_precise(250.0, 200.0)
+            .interaction_targets_at_precise(250.0, 200.0, DecorationInteractionKind::Hover)
             .into_iter()
             .map(|target| target.node_id)
             .collect::<Vec<_>>();
@@ -6214,7 +6263,7 @@ mod tests {
         let item = find_by_id(&layout.root, "item").unwrap().rect;
         let ids = |(x, y): (f64, f64)| {
             layout
-                .interaction_targets_at_precise(x, y)
+                .interaction_targets_at_precise(x, y, DecorationInteractionKind::Hover)
                 .into_iter()
                 .map(|target| target.node_id)
                 .collect::<Vec<_>>()

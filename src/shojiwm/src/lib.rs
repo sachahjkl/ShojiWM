@@ -7,14 +7,16 @@
 mod embedded_runtime;
 pub mod evaluator;
 pub mod paths;
+pub mod user_config;
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use shojiwm_lib::{
     runtime_api::{
         ConfigRuntime, DecorationRequest, EffectRequest, GpuRequest, InputRequest, LaunchContext,
         RuntimeError, RuntimeEvent, RuntimeLauncher, RuntimeReply, RuntimeRequest, WindowRequest,
-        WorkspaceRequest, cli::ArgSpec,
+        WorkspaceRequest,
+        cli::{ArgSpec, CommonArgs},
     },
     ssd::{DecorationEvaluator, WindowDecorationDecisionSnapshot},
 };
@@ -45,13 +47,51 @@ impl RuntimeLauncher for TypeScriptLauncher {
         EXTRA_ARGS
     }
 
+    fn init_config(&self, args: &CommonArgs) -> Result<String, Box<dyn std::error::Error>> {
+        let dir = paths::user_config_dir().ok_or("HOME is not set")?;
+        let runtime_dir = paths::installed_runtime_dir(args.runtime_dir.as_deref());
+        let created = user_config::create_if_missing(&dir, &runtime_dir)?;
+        user_config::update_editor_support(&dir, &runtime_dir)?;
+        Ok(if created {
+            format!("created the ShojiWM config at {}", dir.display())
+        } else {
+            format!("keeping the ShojiWM config at {}", dir.display())
+        })
+    }
+
     fn launch(&self, context: LaunchContext) -> Box<dyn ConfigRuntime> {
+        prepare_user_config(&context);
         let paths = paths::decoration_runtime_paths(&context);
         let evaluator =
             EmbeddedDecorationEvaluator::for_paths(paths.script_path, paths.config_path)
                 .with_working_dir(paths.working_dir)
                 .with_host(context.host);
         Box::new(TypeScriptRuntime { evaluator })
+    }
+}
+
+/// On the first start there is no config yet: begin with the default one. A failure is only
+/// logged; ShojiWM then reports the config it could not load.
+fn prepare_user_config(context: &LaunchContext) {
+    let Some(dir) = paths::user_config_dir() else {
+        return;
+    };
+    // Not for `--dev`, `--config` or the directory of early versions.
+    if context.dev || context.config_path != Some(dir.join(user_config::ENTRY)) {
+        return;
+    }
+    let runtime_dir = paths::installed_runtime_dir(context.runtime_dir.as_deref());
+    match user_config::create_if_missing(&dir, &runtime_dir) {
+        Ok(true) => info!(dir = %dir.display(), "created the default config"),
+        Ok(false) => {}
+        Err(error) => {
+            warn!(dir = %dir.display(), %error, "failed to create the default config");
+            return;
+        }
+    }
+    // A config managed by another tool may be read-only, and works without these.
+    if let Err(error) = user_config::update_editor_support(&dir, &runtime_dir) {
+        info!(dir = %dir.display(), %error, "did not update the config's files for editors");
     }
 }
 
@@ -542,8 +582,100 @@ COMPOSITOR.window.composition = (window) => (
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 
-    /// `locked`, `repeat`, `transparent` and `nonConsuming` reach the compositor with the
-    /// binding, and are left off when not asked for.
+    /// `COMPOSITOR.key.builtin`, `quit()` and `reload()` reach the compositor, and a config
+    /// that fails to load cannot turn the built-in shortcuts off.
+    #[test]
+    fn typescript_runtime_sends_builtin_shortcuts_quit_and_reload() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root should exist");
+        let test_dir =
+            std::env::temp_dir().join(format!("shojiwm-builtin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&test_dir).expect("test directory should be created");
+        let launch = |name: &str, extra: &str| {
+            let config_path = test_dir.join(name);
+            std::fs::write(
+                &config_path,
+                format!(
+                    r#"
+import {{ COMPOSITOR, Label }} from "shoji_wm";
+COMPOSITOR.key.builtin = {{ quit: false }};
+COMPOSITOR.key.bind("quit", "F8", () => COMPOSITOR.quit());
+COMPOSITOR.key.bind("reload", "F7", () => COMPOSITOR.reload());
+COMPOSITOR.window.composition = (window) => <Label text={{window.title}} />;
+{extra}
+"#
+                ),
+            )
+            .expect("test config should be written");
+            let args = CommonArgs::parse(
+                &[
+                    "--dev".to_string(),
+                    "--config".to_string(),
+                    config_path.display().to_string(),
+                    "--runtime-dir".to_string(),
+                    repository_root.display().to_string(),
+                ],
+                TypeScriptLauncher.extra_args(),
+            );
+            let host = RuntimeHost::detached();
+            let runtime =
+                shojiwm_lib::runtime_api::RuntimeBoot::new(Box::new(TypeScriptLauncher), &args)
+                    .launch(host.clone());
+            (host, runtime)
+        };
+        let builtin = |host: &RuntimeHost| {
+            std::iter::from_fn(|| host.pop())
+                .filter_map(|message| match message {
+                    HostMessage::KeyBindings(update) => {
+                        Some((update.builtin.quit, update.builtin.reload))
+                    }
+                    _ => None,
+                })
+                .last()
+        };
+
+        let (host, mut runtime) = launch("config.tsx", "");
+        runtime.preload().expect("config should preload");
+        runtime.enable().expect("config should enable");
+        assert_eq!(builtin(&host), Some((false, true)));
+        for (binding, quits) in [("reload", false), ("quit", true)] {
+            assert!(runtime.invoke_key_binding(binding, 1).unwrap().invoked);
+            let asked = std::iter::from_fn(|| host.pop())
+                .filter_map(|message| match message {
+                    HostMessage::Quit => Some(true),
+                    HostMessage::Reload => Some(false),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(asked, [quits], "{binding}");
+        }
+
+        for (name, extra) in [
+            ("throws.tsx", r#"throw new Error("broken");"#),
+            ("quits.tsx", "COMPOSITOR.quit();"),
+            ("reloads.tsx", "COMPOSITOR.reload();"),
+        ] {
+            let (host, mut runtime) = launch(name, extra);
+            let failed = runtime.preload().is_err() | runtime.enable().is_err();
+            assert!(failed, "{name}");
+            let _ = runtime.scheduler_tick(1.0);
+            assert!(
+                std::iter::from_fn(|| host.pop()).all(|message| match message {
+                    HostMessage::Quit | HostMessage::Reload => false,
+                    HostMessage::KeyBindings(update) => update.builtin == Default::default(),
+                    _ => true,
+                }),
+                "{name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    /// `locked`, `repeat`, `transparent`, `nonConsuming` and `inhibited` reach the compositor
+    /// with the binding, and are left off when not asked for.
     #[test]
     fn typescript_runtime_sends_key_binding_options() {
         let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -562,6 +694,7 @@ COMPOSITOR.key.bind("louder", "XF86AudioRaiseVolume", () => {}, { locked: true, 
 COMPOSITOR.key.bind("plain", "Super+T", () => {});
 COMPOSITOR.key.bind("commit", "Alt", () => {}, { on: "release", transparent: true });
 COMPOSITOR.key.bind("peek", "MouseLeft", () => {}, { nonConsuming: true });
+COMPOSITOR.key.bind("escape", "Super+Escape", () => {}, { inhibited: true });
 COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
 "#,
         )
@@ -599,16 +732,18 @@ COMPOSITOR.window.composition = (window) => <Label text={window.title} />;
                     entry.repeat,
                     entry.transparent,
                     entry.non_consuming,
+                    entry.inhibited,
                 )
             })
             .collect::<Vec<_>>();
         assert_eq!(
             flags,
             [
-                ("commit", false, false, true, false),
-                ("louder", true, true, false, false),
-                ("peek", false, false, false, true),
-                ("plain", false, false, false, false),
+                ("commit", false, false, true, false, false),
+                ("escape", false, false, false, false, true),
+                ("louder", true, true, false, false, false),
+                ("peek", false, false, false, true, false),
+                ("plain", false, false, false, false, false),
             ]
         );
 

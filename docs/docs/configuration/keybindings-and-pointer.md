@@ -20,7 +20,7 @@ COMPOSITOR.key.bind('terminal', 'Super+T', () => {
 | `id` | `string` | Unique name (shown in help UIs). Re-binding the same id replaces it. |
 | `shortcut` | `string` | Modifier+key notation, e.g. `"Super+Shift+Left"` |
 | `handler` | `() => void` | Called when the shortcut fires |
-| `options` | `{on?: "press" \| "release", within?: number, transparent?: boolean, nonConsuming?: boolean}` | When to fire — defaults to `"press"`. `within`: see [tap bindings](#tap-bindings-on-release) |
+| `options` | `{on?: "press" \| "release", within?: number, transparent?: boolean, nonConsuming?: boolean, inhibited?: boolean}` | When to fire — defaults to `"press"`. `within`: see [tap bindings](#tap-bindings-on-release) |
 
 ### Shortcut syntax
 
@@ -168,22 +168,67 @@ the handler runs, a mouse button after it. While an `Auto` SSD `<Popup>` is
 open, `Escape` closes it before any binding sees the key, so an `Escape`
 binding does not run and the client does not get the key.
 
+### Clients that capture the keyboard (`inhibited`)
+
+A client can ask the compositor to leave all keys to it while it has keyboard
+focus (`zwp_keyboard_shortcuts_inhibitor_v1`): remote desktops, virtual
+machines and game streaming clients such as Moonlight do so to capture the
+keyboard. ShojiWM grants the request. While that client is focused, no key
+binding and no modifier tap fires, `Super+Shift+Q` and `Super+Shift+R`
+included, and the keys reach the client. Only VT switching (`Ctrl+Alt+F1`…
+`F12`) stays, and focusing another window with the mouse ends it. Mouse
+bindings are not affected.
+
+`inhibited: true` keeps a binding firing for such a client, so it can be the
+way out by keyboard:
+
+```ts
+// The launcher takes keyboard focus, and with it the keys, from the client.
+COMPOSITOR.key.bind('launcher', 'Super+Space', () => {
+  COMPOSITOR.process.spawn({command: ['fuzzel']});
+}, {inhibited: true});
+```
+
+It applies to keys and modifier taps, and is rejected on mouse buttons and the
+wheel. In Rust it is `KeyBindOptions::new().inhibited()`.
+
 ### Quit and reload
 
 `Super+Shift+Q` (quit) and `Super+Shift+R` (reload the config) are built into
-the compositor and always work, even while the config is broken. The same two
-actions are available from the command line, so a status bar, a script or a
-binding of your own can trigger them:
+the compositor. `COMPOSITOR.key.builtin` turns them off, and
+`COMPOSITOR.quit()` and `COMPOSITOR.reload()` do the same from a handler. To quit
+with another key, for example:
+
+```ts
+COMPOSITOR.key.builtin = {
+  quit: false, // Super+Shift+Q
+  reload: true, // Super+Shift+R
+};
+COMPOSITOR.key.bind('quit', 'Super+Ctrl+Q', () => COMPOSITOR.quit());
+```
+
+- Both are on unless set to `false`. The default config writes them out, so that
+  they are easy to find.
+- One that is off is a key like any other: it reaches your bindings and the
+  focused window.
+- If ShojiWM starts with a config that fails to load, both are on.
+- They do not work while a client
+  [captures the keyboard](#clients-that-capture-the-keyboard-inhibited), or on
+  the lock screen. During an [input grab](#input-grab), those that are on do.
+- With `reload: false`, a failed reload keeps the running config, and with it the
+  setting. Run `shoji_wm --reload` in a terminal to apply the fix.
+- `COMPOSITOR.quit()` and `COMPOSITOR.reload()` throw while the config loads. Call
+  them from a handler.
+
+In Rust these are `COMPOSITOR.key.set_builtin(BuiltinShortcuts { .. })`,
+`COMPOSITOR.quit()` and `COMPOSITOR.reload()`.
+
+Both actions are also available from the command line, so a status bar or a
+script can trigger them:
 
 ```sh
 shoji_wm --quit     # or -q
 shoji_wm --reload   # or -r
-```
-
-```ts
-COMPOSITOR.key.bind('reload', 'Super+Ctrl+R', () => {
-  COMPOSITOR.process.spawn({command: ['shoji_wm', '--reload']});
-});
 ```
 
 The command talks to the running compositor over the socket named by

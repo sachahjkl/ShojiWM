@@ -6,12 +6,12 @@ use super::{
     DecorationInteractionHandlers, DecorationNode, DecorationNodeKind,
     DecorationStateChangeHandler, DecorationStyle, Edges, EffectAlphaMode, EffectInput,
     EffectInvalidationPolicy, EffectOptimize, EffectOutsets, EffectRegion, EffectStage, ImageNode,
-    JustifyContent, LabelNode, LayoutDirection, LowResolutionInput, NodeTransform, NoiseKind,
-    NoiseStage, Overflow, PaintShader, PointerEvents, PopupAlign, PopupCollision,
-    PopupDismissHandlers, PopupHandlers, PopupLayer, PopupMode, PopupNode, PopupPlacement,
-    PositionOffsets, ResizeEdges, ShaderEffectNode, ShaderModule, ShaderStage, ShaderUniformValue,
-    StylePosition, TextShadow, WindowAction, WindowBorderInteraction, WindowEffectConfig,
-    WindowEffectSlot, WindowResizeHitArea, WindowSourceInclude,
+    JustifyContent, LabelNode, LayoutDirection, NodeTransform, NoiseKind, NoiseStage, Overflow,
+    PaintShader, PointerEvents, PopupAlign, PopupCollision, PopupDismissHandlers, PopupHandlers,
+    PopupLayer, PopupMode, PopupNode, PopupPlacement, PositionOffsets, ResizeEdges,
+    ShaderEffectNode, ShaderModule, ShaderStage, ShaderUniformValue, StylePosition, TextShadow,
+    WindowAction, WindowBorderInteraction, WindowEffectConfig, WindowEffectSlot,
+    WindowResizeHitArea, WindowSourceInclude,
 };
 
 // boxing left as a follow-up (touches all deserialization/match sites)
@@ -235,12 +235,14 @@ pub struct WireCompiledEffect {
 #[serde(rename_all = "camelCase")]
 pub struct WireEffectOptimize {
     #[serde(default)]
-    pub low_resolution_input: Option<WireLowResolutionInput>,
+    pub low_resolution_input: Option<WireShortcut>,
+    #[serde(default)]
+    pub partial_redraw: Option<WireShortcut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
-pub enum WireLowResolutionInput {
+pub enum WireShortcut {
     Allowed(bool),
     /// "auto"
     Mode(String),
@@ -851,11 +853,10 @@ fn decode_compiled_effect(
         Some(_) => return Err(DecorationBridgeError::InvalidShaderDescriptor),
     };
 
-    let low_resolution_input = match value.optimize.unwrap_or_default().low_resolution_input {
-        None => LowResolutionInput::Auto,
-        Some(WireLowResolutionInput::Allowed(allowed)) => allowed.into(),
-        Some(WireLowResolutionInput::Mode(mode)) if mode == "auto" => LowResolutionInput::Auto,
-        Some(_) => return Err(DecorationBridgeError::InvalidShaderDescriptor),
+    let optimize = value.optimize.unwrap_or_default();
+    let optimize = EffectOptimize {
+        low_resolution_input: decode_shortcut(optimize.low_resolution_input)?,
+        partial_redraw: decode_shortcut(optimize.partial_redraw)?,
     };
 
     let effect = CompiledEffect {
@@ -864,13 +865,23 @@ fn decode_compiled_effect(
         invalidate,
         pipeline: stages,
         alpha,
-        optimize: EffectOptimize {
-            low_resolution_input,
-        },
+        optimize,
     };
     validate_effect_state_descriptors(&effect)?;
     validate_conditional_render_to_names(&effect)?;
     Ok(effect)
+}
+
+/// `true`, `false`, or "auto", which is also the default.
+fn decode_shortcut<T: Default + From<bool>>(
+    value: Option<WireShortcut>,
+) -> Result<T, DecorationBridgeError> {
+    match value {
+        None => Ok(T::default()),
+        Some(WireShortcut::Allowed(allowed)) => Ok(allowed.into()),
+        Some(WireShortcut::Mode(mode)) if mode == "auto" => Ok(T::default()),
+        Some(_) => Err(DecorationBridgeError::InvalidShaderDescriptor),
+    }
 }
 
 impl TryFrom<WireBackgroundEffectConfig> for BackgroundEffectConfig {
@@ -1774,6 +1785,7 @@ impl TryFrom<WireOnClick> for WindowAction {
 mod tests {
     use super::*;
     use crate::ssd::{DecorationNodeKind, LayoutDirection};
+    use crate::ssd::{LowResolutionInput, PartialRedraw};
 
     #[test]
     fn decode_simple_window_border_tree() {
@@ -1868,7 +1880,8 @@ mod tests {
               "kind": "runtime-state-handler",
               "trueId": "active-true",
               "falseId": "active-false"
-            }
+            },
+            "onMiddleClick": { "kind": "runtime-handler", "id": "middle" }
           },
           "children": []
         }
@@ -1891,6 +1904,7 @@ mod tests {
                 .map(|handler| handler.handler_for(false)),
             Some("active-false")
         );
+        assert_eq!(tree.interaction.middle_click.as_deref(), Some("middle"));
     }
 
     #[test]
@@ -1926,7 +1940,10 @@ mod tests {
         );
         assert_eq!(layout.right_click_handler_at(75.0, 5.0), None);
         let target = layout
-            .interaction_target_at(crate::ssd::LogicalPoint::new(5, 5))
+            .interaction_target_at(
+                crate::ssd::LogicalPoint::new(5, 5),
+                crate::ssd::DecorationInteractionKind::MiddleClick,
+            )
             .expect("the middle-click target should still exist");
         assert_eq!(target.handlers.middle_click.as_deref(), Some("middle"));
     }
@@ -2024,6 +2041,39 @@ mod tests {
             assert_eq!(decode(optimize).unwrap(), expected, "{optimize}");
         }
         assert!(decode(r#", "optimize": { "lowResolutionInput": "always" }"#).is_err());
+    }
+
+    #[test]
+    fn decode_partial_redraw() {
+        let decode = |optimize: &str| {
+            let wire: WireCompiledEffect = serde_json::from_str(&format!(
+                r#"{{ "kind": "compiled-effect", "pipeline": [{{ "kind": "noise" }}],
+                    "optimize": {optimize} }}"#
+            ))
+            .expect("effect should deserialize");
+            CompiledEffect::try_from(wire).map(|effect| effect.optimize)
+        };
+        for (optimize, expected) in [
+            ("null", PartialRedraw::Auto),
+            (r#"{ "lowResolutionInput": true }"#, PartialRedraw::Auto),
+            (r#"{ "partialRedraw": "auto" }"#, PartialRedraw::Auto),
+            (r#"{ "partialRedraw": true }"#, PartialRedraw::Always),
+            (r#"{ "partialRedraw": false }"#, PartialRedraw::Never),
+        ] {
+            assert_eq!(
+                decode(optimize).unwrap().partial_redraw,
+                expected,
+                "{optimize}"
+            );
+        }
+        // One does not decide the other.
+        assert_eq!(
+            decode(r#"{ "partialRedraw": true }"#)
+                .unwrap()
+                .low_resolution_input,
+            LowResolutionInput::Auto
+        );
+        assert!(decode(r#"{ "partialRedraw": "always" }"#).is_err());
     }
 
     #[test]

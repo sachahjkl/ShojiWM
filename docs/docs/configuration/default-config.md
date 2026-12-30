@@ -70,8 +70,10 @@ moment later — switch the game to windowed mode first, then press the key.
 | Shortcut | Action |
 | --- | --- |
 | `Super` + `←` / `→` | Move focus to the left / right tile |
-| `Super` + `Ctrl` + `←` / `→` | Move focus to the left / right tile (alias) |
+| `Super` + `Ctrl` + `←` / `→` | The same; at the end of the row, on to the monitor beside |
 | `Super` + `Shift` + `←` / `→` | Move the focused tile left / right |
+| `Super` + `Ctrl` + `Shift` + `←` / `→` | The same; at the end of the row, on to the monitor beside |
+| `Super` + `H` | Show the two tiles nearest the middle of the screen side by side, half each; one alone on it (maximized) gets half of it |
 | `Super` + `Ctrl` + `↑` / `↓` | Switch to the previous / next workspace |
 | `Super` + `Shift` + `↑` / `↓` | Move the focused window to the previous / next workspace |
 
@@ -93,8 +95,14 @@ See [Flip 3D](#flip-3d) below. With `WINDOW_SWITCHER_STYLE = "grid"` in
 
 Every workspace of the monitor under the cursor, stacked top to bottom and seen
 from further away (`packages/config/src/overview.tsx`), over the darkened
-wallpaper. Minimized windows are not shown. Going to a tiled window scrolls its
-workspace only when the window is not whole in view there.
+wallpaper. Minimized windows are not shown. A tiled window ends up at the left or
+the right of the screen: with a click, so that the clicked spot is closest to the
+middle (click where two tiles meet to see both), with the keys, next to a
+neighbor if both fit. A maximized one is in the middle. A frame shows what
+will be on the screen; it changes sides as the pointer moves along a window. While
+picking with the keys, a fainter frame shows the picked window. As the view moves
+away, what was out of sight comes in one after another, from the middle of the
+screen outwards.
 
 | Shortcut | Action |
 | --- | --- |
@@ -109,13 +117,14 @@ workspace only when the window is not whole in view there.
 | `Escape`, `Super` + `O`, click outside the workspaces | Back to where it was opened |
 
 The constants at the top of `overview.tsx` set the zoom, the gaps, how dark the
-wallpaper is, the speed of the gestures and the motion. The frame round the picked window has the
-`primary` color of the scheme.
+wallpaper is, the speed of the gestures and the motion. The frames have the `primary` color of
+the scheme.
 
 ### System (built into the compositor)
 
-These are hard-wired in the compositor itself, not defined by the config — so
-they keep working even if your config is broken.
+These are part of the compositor itself, so they work even if it starts with a
+broken config. `COMPOSITOR.key.builtin` near the key bindings in `index.tsx` turns
+them off.
 
 | Shortcut | Action |
 | --- | --- |
@@ -236,6 +245,12 @@ default config are the maintainer's hardware. You will almost certainly want to
 adjust these for your own monitors — see [Outputs](./outputs.md).
 :::
 
+These are the defaults. The display settings of the shell (shoji-bar-4) go over
+them: resolution, refresh rate, scale, rotation, arrangement, mirroring, HDR,
+variable refresh rate and which monitors are used, sent over the IPC socket
+(`displays.*`, in `src/displays.ts`). A change that is being tried goes back by
+itself unless it is confirmed in time, also when the shell is gone. A shell that doesn't use this leaves the defaults as they are.
+
 ## Input
 
 Defaults applied by `input.configure`:
@@ -283,9 +298,9 @@ On launch the default config:
 
 - Sets environment variables for Wayland and the fcitx5 input method
   (`QT_QPA_PLATFORM`, `QT_IM_MODULE`, etc.).
-- Starts **fcitx5** (input method), **shoji-bar-4** (the shell, from
-  `~/.config/shoji-bar-4/target/release/shoji-bar-4`), and **cliphist**
-  clipboard-history watchers.
+- Starts **fcitx5** (input method), **shoji-bar-4** (the shell; your own build in
+  `~/.config/shoji-bar-4/target/release/` if there is one, otherwise from `PATH`),
+  and **cliphist** clipboard-history watchers.
 
 These expect the corresponding programs to be installed. Remove or adjust the
 `process` / `env` calls in your config if you use different tools — see

@@ -99,11 +99,11 @@ pub mod prelude {
         },
         compositor::{
             Command, CursorPosition, CursorPositionSnapshot, CursorTransform, DisableEvent,
-            EnableEvent, FramePacing, HeadlessOutputOptions, HotCorner, HotCornerOptions,
-            InputChangeEvent, KeyBindOptions, LockBackground, OutputChangeEvent, OutputConfig,
-            OutputContext, OutputPower, OutputPowerOptions, PointerRegion, PointerRegionAnchor,
-            PointerRegionEventSnapshot, PointerRegionOffset, PointerRegionPhase, PointerRegionSize,
-            Sender, SurfaceRef,
+            EnableEvent, FramePacing, GesturePinchEvent, HeadlessOutputOptions, HotCorner,
+            HotCornerOptions, InputChangeEvent, KeyBindOptions, LockBackground, OutputChangeEvent,
+            OutputConfig, OutputContext, OutputPower, OutputPowerOptions, PointerRegion,
+            PointerRegionAnchor, PointerRegionEventSnapshot, PointerRegionOffset,
+            PointerRegionPhase, PointerRegionSize, Sender, SurfaceRef,
         },
         dnd::{
             DragAction, DragActions, DragDevice, DragEnd, DragEndKind, DragIconInfo, DragPoint,
@@ -151,9 +151,10 @@ pub mod prelude {
         window_stack::{Placement, WindowStack},
     };
     pub use shojiwm_lib::backend::composition::FrontToBack;
+    pub use shojiwm_lib::runtime_key_binding::BuiltinShortcuts;
     pub use shojiwm_lib::ssd::{
         AlignItems, BlendMode, BoxShadow, Color, EffectRegion, ImageFit, JustifyContent,
-        LowResolutionInput, Overflow, PointerEvents, PopupAlign, PopupCollision,
+        LowResolutionInput, Overflow, PartialRedraw, PointerEvents, PopupAlign, PopupCollision,
         PopupDismissReason, PopupLayer, PopupMode, PopupPlacement, StylePosition, TextShadow,
         WindowAction, WindowContentType,
     };

@@ -322,6 +322,7 @@ import {
   installAssetResolverBridge,
   installOverlayBridge,
   installSessionLockBridge,
+  discardBuiltinShortcuts,
   installKeyBridge,
   installProcessResolverBridge,
   installRuntimeHooks,
@@ -864,7 +865,7 @@ interface EvaluateSuccess {
   actions?: RuntimeWindowAction[];
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -918,7 +919,7 @@ interface SchedulerTickSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -933,7 +934,7 @@ interface WindowClosedSuccess {
   kind: "windowClosed";
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -1018,7 +1019,7 @@ interface InvokeHandlerSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -1040,7 +1041,7 @@ interface InvokeKeyBindingSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -1063,7 +1064,7 @@ interface WindowResizeSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
@@ -1084,7 +1085,7 @@ interface WindowMoveSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
@@ -1109,8 +1110,9 @@ interface WindowStateRequestSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
+  inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
   processActions?: RuntimeProcessSpawnAction[];
@@ -1142,8 +1144,9 @@ interface StartCloseSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
+  inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
   processActions?: RuntimeProcessSpawnAction[];
@@ -1164,6 +1167,8 @@ interface NativeInteractionSuccess {
     | "windowMove"
     | "windowResize";
   invoked: boolean;
+  /** `gesturePinch` only: a listener called `event.consume()`. */
+  consumed?: boolean;
   dirty: boolean;
   dirtyWindowIds: string[];
   dirtyManagedWindowIds?: string[];
@@ -1173,7 +1178,7 @@ interface NativeInteractionSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -1200,8 +1205,9 @@ interface EvaluateLayerEffectsSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
+  inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
   processActions?: RuntimeProcessSpawnAction[];
@@ -1215,7 +1221,7 @@ interface EvaluatePopupEffectsSuccess {
   nextPollInMs?: number;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
   inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
@@ -1229,8 +1235,9 @@ interface LifecycleEnableSuccess {
   kind: "lifecycleEnable";
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
-  keyBindingConfig?: { entries: RuntimeKeyBindingConfigEntry[] };
+  keyBindingConfig?: RuntimeKeyBindingConfig;
   pointerConfig?: RuntimePointerConfig;
+  inputConfig?: { config: InputConfigDraft };
   eventConfig?: RuntimeEventConfig;
   processConfig?: { entries: RuntimeProcessConfigEntry[] };
   processActions?: RuntimeProcessSpawnAction[];
@@ -1244,11 +1251,16 @@ interface LifecycleDisableSuccess {
   state: RuntimePersistedState;
 }
 
+/** A request without a snapshot named a window this runtime has no state for. */
+class UnknownWindowError extends Error {}
+
 interface RuntimeFailure {
   requestId: number;
   ok: false;
   kind?: RuntimeRequest["kind"];
   error: string;
+  /** Only this window is unknown here; the runtime itself is fine. */
+  unknownWindow?: boolean;
   displayConfig?: { outputs: DisplayConfigDraft };
   workspaceConfig?: WorkspaceConfigPayload;
 }
@@ -1299,6 +1311,11 @@ interface RuntimeKeyBindingConfigEntry {
   on: "press" | "release";
 }
 
+interface RuntimeKeyBindingConfig {
+  entries: RuntimeKeyBindingConfigEntry[];
+  builtin: { quit: boolean; reload: boolean };
+}
+
 interface RuntimePointerConfig {
   windowMoveModifier?: string;
 }
@@ -1326,11 +1343,8 @@ function pendingProcessActionsPayload():
   return actions.length > 0 ? actions : undefined;
 }
 
-function pendingKeyBindingConfigPayload():
-  { entries: RuntimeKeyBindingConfigEntry[] } | undefined {
-  const entries = takePendingKeyBindingConfig() as
-    RuntimeKeyBindingConfigEntry[] | undefined;
-  return entries ? { entries } : undefined;
+function pendingKeyBindingConfigPayload(): RuntimeKeyBindingConfig | undefined {
+  return takePendingKeyBindingConfig();
 }
 
 function pendingPointerConfigPayload(): RuntimePointerConfig | undefined {
@@ -1656,7 +1670,10 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
       beginInputConfigurationRegistration();
       beginPointerConfigRegistration();
       beginProcessConfigRegistration();
-      loadedConfig = (await import(moduleUrl).finally(() => {
+      loadedConfig = (await import(moduleUrl).catch((error) => {
+        discardBuiltinShortcuts();
+        throw error;
+      }).finally(() => {
         commitKeyBindingRegistration();
         commitOutputConfigurationRegistration();
         commitWorkspaceConfigurationRegistration();
@@ -1681,7 +1698,7 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
   for await (const request of readEmbeddedMessages(embeddedBridge)) {
     activeRequest = ++requestSerial;
     try {
-      if ("displayState" in request) {
+      if ("displayState" in request && request.displayState) {
         updateOutputState(request.displayState);
       }
       if ("inputState" in request) {
@@ -2132,7 +2149,7 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
             const inputConfig = pendingInputConfigPayload();
             const processConfig = pendingProcessConfigPayload();
             const processActions = pendingProcessActionsPayload();
-            const response: EvaluateSuccess = {
+            const response: StartCloseSuccess = {
               requestId: request.requestId,
               ok: true,
               kind: "startClose",
@@ -2528,9 +2545,8 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
               processActions,
             });
           } else if (request.kind === "gesturePinch") {
-            const result = interactionMutationResult(
-              events.emitGesturePinch(request.event),
-            );
+            const { invoked, consumed } = events.emitGesturePinch(request.event);
+            const result = { ...interactionMutationResult(invoked), consumed };
             const keyBindingConfig = pendingKeyBindingConfigPayload();
             const pointerConfig = pendingPointerConfigPayload();
             const inputConfig = pendingInputConfigPayload();
@@ -2628,10 +2644,15 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
               processActions,
             });
           } else {
+            // The pointerMove and gestureSwipe requests each carry two kinds,
+            // and narrowing on `kind === a || kind === b` cannot drop a
+            // union member whose kind is itself a union, so only
+            // invokeHandler is left here at runtime but not to the checker.
+            const handlerRequest = request as InvokeHandlerRequest;
             const result = invokeHandler(
               effectConfig,
-              request.windowId,
-              request.handlerId,
+              handlerRequest.windowId,
+              handlerRequest.handlerId,
             );
             const keyBindingConfig = pendingKeyBindingConfigPayload();
             const pointerConfig = pendingPointerConfigPayload();
@@ -2643,7 +2664,7 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
               ok: true,
               kind: "invokeHandler",
               ...result,
-              effectTargetId: request.windowId,
+              effectTargetId: handlerRequest.windowId,
               displayConfig: pendingDisplayConfigPayload(),
               workspaceConfig: pendingWorkspaceConfigPayload(),
               keyBindingConfig,
@@ -2664,6 +2685,7 @@ async function main(configPath: string, embeddedBridge: EmbeddedRuntimeBridge) {
           error instanceof Error
             ? (error.stack ?? error.message)
             : String(error),
+        unknownWindow: error instanceof UnknownWindowError,
         displayConfig: pendingDisplayConfigPayload(),
         workspaceConfig: pendingWorkspaceConfigPayload(),
       });
@@ -2694,7 +2716,9 @@ function evaluateCached(
   let entry = cacheByWindowId.get(windowId);
   if (!entry) {
     if (!snapshot) {
-      throw new Error(`missing cache entry for closing window ${windowId}`);
+      throw new UnknownWindowError(
+        `missing cache entry for closing window ${windowId}`,
+      );
     }
     if (snapshot.id !== windowId) {
       throw new Error(
@@ -3254,7 +3278,7 @@ function numericUniformSnapshot(
     }
     const flattened: number[] = [];
     for (const element of value.values) {
-      const entries = width === 1 ? [element] : element;
+      const entries: unknown = width === 1 ? [element] : element;
       if (
         !Array.isArray(entries) ||
         entries.length !== width ||
@@ -3632,6 +3656,8 @@ function evaluateWindowDecorationPolicy(
       fullscreen: unsupportedAction,
       unfullscreen: unsupportedAction,
       focus: unsupportedAction,
+      focusOnRequest: unsupportedAction,
+      unfocus: unsupportedAction,
       scheduleAnimation: unsupportedAction,
       cancelAnimation: unsupportedAction,
       setCloseAnimationDuration: unsupportedAction,
@@ -4047,7 +4073,9 @@ function layerUsableAreaChanged(
     read(layer.outputName) !== snapshot.outputName ||
     read(layer.exclusiveEdge) !== snapshot.exclusiveEdge ||
     currentExclusiveZone.mode !== nextExclusiveZone.mode ||
-    currentExclusiveZone.size !== nextExclusiveZone.size ||
+    (currentExclusiveZone.mode === "exclusive" &&
+      nextExclusiveZone.mode === "exclusive" &&
+      currentExclusiveZone.size !== nextExclusiveZone.size) ||
     currentAnchor.top !== nextAnchor.top ||
     currentAnchor.right !== nextAnchor.right ||
     currentAnchor.bottom !== nextAnchor.bottom ||
@@ -4144,6 +4172,7 @@ function identityManagedWindow(): ManagedWindowState {
     idle: false,
     interactive: true,
     forceRectSize: false,
+    tiled: false,
     zIndex: 0,
     transform: identityTransform(),
   };
@@ -4580,6 +4609,7 @@ function processSchedulerTick(tickOutput: string | undefined): {
   dirtyWindowIds: string[];
   dirtyManagedWindowIds?: string[];
   dirtyWindowNodeIds?: Record<string, string[]>;
+  dirtyLayerIds?: string[];
   dirtyLayerNodeIds?: Record<string, string[]>;
   actions: RuntimeWindowAction[];
   nextPollInMs?: number;
@@ -5181,7 +5211,7 @@ function countSerializedNodes(node: unknown): number {
   const record = node as { children?: unknown[] };
   return (
     1 +
-    (record.children ?? []).reduce(
+    (record.children ?? []).reduce<number>(
       (sum, child) => sum + countSerializedNodes(child),
       0,
     )
@@ -5396,7 +5426,7 @@ const nativeCachedResponseView = new DataView(
 
 function tryWriteNativeCachedResponse(
   output: EmbeddedRuntimeBridge,
-  response: EvaluateSuccess,
+  response: EvaluateSuccess | StartCloseSuccess,
   updates: PendingRuntimeResponseUpdates,
   windowId: string,
 ): boolean {
@@ -5452,12 +5482,13 @@ function tryWriteNativeCachedResponse(
   if (managedWindow.confinePointer) flags |= 1 << 13;
 
   const rect = managedWindow.rect;
+  const origin = read(transform.origin);
   const fields = [
     response.requestId,
     response.nextPollInMs ?? -1,
     flags,
-    transform.origin.x,
-    transform.origin.y,
+    origin.x,
+    origin.y,
     transform.translateX,
     transform.translateY,
     transform.scaleX,
@@ -5469,7 +5500,14 @@ function tryWriteNativeCachedResponse(
     rect?.height ?? 0,
     managedWindow.zIndex ?? 0,
   ];
-  if (fields.some((value) => !Number.isFinite(value))) {
+  // The transform is a snapshot of plain numbers; anything else (a signal
+  // that was never read) falls back to the JSON response.
+  if (
+    !fields.every(
+      (value): value is number =>
+        typeof value === "number" && Number.isFinite(value),
+    )
+  ) {
     return false;
   }
   for (let index = 0; index < fields.length; index++) {

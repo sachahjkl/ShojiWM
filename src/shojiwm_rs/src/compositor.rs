@@ -16,7 +16,7 @@
 //! inside callbacks.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -33,7 +33,7 @@ use shojiwm_lib::{
     output_power::RuntimeOutputPowerRequest,
     runtime_api::HostMessage,
     runtime_input::{RuntimeInputConfig, RuntimeInputDeviceSnapshot},
-    runtime_key_binding::{RuntimeKeyBindingEntry, RuntimeKeyBindingPhase},
+    runtime_key_binding::{BuiltinShortcuts, RuntimeKeyBindingEntry, RuntimeKeyBindingPhase},
     runtime_process::{
         RuntimeProcessAction, RuntimeProcessEntry, RuntimeProcessLaunch,
         RuntimeProcessReloadPolicy, RuntimeProcessRestartPolicy, RuntimeProcessRunPolicy,
@@ -43,12 +43,13 @@ use shojiwm_lib::{
         RuntimeWorkspaceCreateEvent, RuntimeWorkspaceMoveWindowEvent,
     },
     ssd::{
-        GestureSwipeEventSnapshot, PointerMoveEventSnapshot, PopupParentKindSnapshot,
-        SurfacePolicy, WaylandLayerSnapshot, WaylandOutputSnapshot, WaylandPopupSnapshot,
-        WaylandWindowSnapshot, WindowActivateRequestEventSnapshot, WindowDecorationClientSnapshot,
-        WindowDecorationModeSnapshot, WindowDecorationPolicyContextSnapshot,
-        WindowFullscreenRequestEventSnapshot, WindowMaximizeRequestEventSnapshot,
-        WindowMinimizeRequestEventSnapshot, WindowMoveEventSnapshot, WindowResizeEventSnapshot,
+        GesturePinchEventSnapshot, GestureSwipeEventSnapshot, PointerMoveEventSnapshot,
+        PopupParentKindSnapshot, SurfacePolicy, WaylandLayerSnapshot, WaylandOutputSnapshot,
+        WaylandPopupSnapshot, WaylandWindowSnapshot, WindowActivateRequestEventSnapshot,
+        WindowDecorationClientSnapshot, WindowDecorationModeSnapshot,
+        WindowDecorationPolicyContextSnapshot, WindowFullscreenRequestEventSnapshot,
+        WindowMaximizeRequestEventSnapshot, WindowMinimizeRequestEventSnapshot,
+        WindowMoveEventSnapshot, WindowResizeEventSnapshot,
         window_model::{LayerEdgeSnapshot, LayerExclusiveZoneSnapshot, LayerKindSnapshot},
     },
 };
@@ -134,7 +135,55 @@ pub struct DisableEvent {
     pub reason: String,
 }
 
+/// Passed to [`EventController::on_gesture_pinch`] listeners. Reads like the
+/// snapshot it wraps: `event.phase`, `event.scale`, ...
+#[derive(Debug)]
+pub struct GesturePinchEvent {
+    snapshot: GesturePinchEventSnapshot,
+    consumed: Cell<bool>,
+}
+
+impl GesturePinchEvent {
+    pub(crate) fn new(snapshot: GesturePinchEventSnapshot) -> Self {
+        Self {
+            snapshot,
+            consumed: Cell::new(false),
+        }
+    }
+
+    /// Keep this pinch from the client, to its end; one call is enough. On
+    /// `Begin` the client sees nothing of the pinch; later, it is told the
+    /// pinch was cancelled.
+    pub fn consume(&self) {
+        self.consumed.set(true);
+    }
+
+    pub(crate) fn is_consumed(&self) -> bool {
+        self.consumed.get()
+    }
+}
+
+impl std::ops::Deref for GesturePinchEvent {
+    type Target = GesturePinchEventSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
 impl Compositor {
+    /// Quit ShojiWM and everything running in it, like `shoji_wm --quit`. For the built-in
+    /// `Super+Shift+Q`, see [`KeyController::set_builtin`].
+    pub fn quit(&self) {
+        runtime::send(HostMessage::Quit);
+    }
+
+    /// Reload, like `shoji_wm --reload`: runs what [`Self::on_reload`] registered. For the
+    /// built-in `Super+Shift+R`, see [`KeyController::set_builtin`].
+    pub fn reload(&self) {
+        runtime::send(HostMessage::Reload);
+    }
+
     /// Run once outputs and input devices are known.
     pub fn on_enable(&self, listener: impl Fn(&EnableEvent) + 'static) {
         with_registry(|registry| registry.listeners.enable.push(Rc::new(listener)));
@@ -490,6 +539,10 @@ pub struct KeyBindOptions {
     /// A key or a mouse button: the handler runs and the event still reaches
     /// the client.
     pub non_consuming: bool,
+    /// A key or a modifier tap: also fire while the focused client inhibits
+    /// the compositor's shortcuts (a remote desktop or a VM capturing the
+    /// keyboard). Mouse bindings are never inhibited.
+    pub inhibited: bool,
 }
 
 impl KeyBindOptions {
@@ -521,9 +574,23 @@ impl KeyBindOptions {
         self.non_consuming = true;
         self
     }
+
+    pub fn inhibited(mut self) -> Self {
+        self.inhibited = true;
+        self
+    }
 }
 
 impl KeyController {
+    /// Turn the shortcuts built into the compositor on or off. One that is off is a key like
+    /// any other: it reaches your bindings and the focused window.
+    pub fn set_builtin(&self, shortcuts: BuiltinShortcuts) {
+        with_registry(|registry| {
+            registry.builtin_shortcuts = shortcuts;
+            registry.pending.key_bindings = true;
+        });
+    }
+
     /// Whether the binding handler running now runs again because its key is
     /// held ([`KeyBindOptions::repeat`]). False for the press and outside a
     /// handler.
@@ -560,6 +627,7 @@ impl KeyController {
                 repeat: false,
                 transparent: false,
                 non_consuming: false,
+                inhibited: false,
             },
             handler,
         );
@@ -594,6 +662,7 @@ impl KeyController {
                 repeat: options.repeat,
                 transparent: options.transparent,
                 non_consuming: options.non_consuming,
+                inhibited: options.inhibited,
             },
             handler,
         );
@@ -613,6 +682,7 @@ impl KeyController {
                 repeat: false,
                 transparent: false,
                 non_consuming: false,
+                inhibited: false,
             },
             handler,
         );
@@ -1637,20 +1707,16 @@ impl EventController {
     }
 
     /// Touchpad pinches (begin, update, end or cancel), answered before the
-    /// compositor moves on. Clients never receive pinches; one that begins
-    /// under an input grab goes to the grab instead.
-    pub fn on_gesture_pinch(
-        &self,
-        listener: impl Fn(&shojiwm_lib::ssd::GesturePinchEventSnapshot) + 'static,
-    ) {
+    /// compositor moves on. The client under the pointer gets them too, unless
+    /// a listener calls [`GesturePinchEvent::consume`]. One that begins under
+    /// an input grab goes to the grab instead.
+    pub fn on_gesture_pinch(&self, listener: impl Fn(&GesturePinchEvent) + 'static) {
         add_filtered(|listeners| listeners.gesture_pinch.push(Rc::new(listener)));
     }
 
-    /// Touchpad pinches (begin, update, end or cancel), after the fact.
-    pub fn on_gesture_pinch_async(
-        &self,
-        listener: impl Fn(&shojiwm_lib::ssd::GesturePinchEventSnapshot) + 'static,
-    ) {
+    /// Touchpad pinches (begin, update, end or cancel), after the fact: too
+    /// late to keep them from the client.
+    pub fn on_gesture_pinch_async(&self, listener: impl Fn(&GesturePinchEventSnapshot) + 'static) {
         add_filtered(|listeners| listeners.gesture_pinch_async.push(Rc::new(listener)));
     }
 }

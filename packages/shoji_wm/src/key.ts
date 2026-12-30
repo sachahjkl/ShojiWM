@@ -1,4 +1,5 @@
 import type {
+  BuiltinShortcuts,
   KeyBindingController,
   KeyBindingEventPhase,
   KeyBindingOptions,
@@ -13,6 +14,7 @@ interface RuntimeKeyBindingConfigEntry {
   repeat?: boolean;
   transparent?: boolean;
   non_consuming?: boolean;
+  inhibited?: boolean;
 }
 
 type KeyBindingHandler = () => void;
@@ -29,7 +31,39 @@ let desiredKeyBindingEntries = new Map<string, RuntimeKeyBindingConfigEntry>();
 let desiredKeyBindingHandlers = new Map<string, KeyBindingHandler>();
 let stagedKeyBindingEntries: Map<string, RuntimeKeyBindingConfigEntry> | null = null;
 let stagedKeyBindingHandlers: Map<string, KeyBindingHandler> | null = null;
+let desiredBuiltin: BuiltinShortcuts = { quit: true, reload: true };
+let stagedBuiltin: BuiltinShortcuts | null = null;
 let pendingKeyBindingConfig = false;
+
+/** Whether the config module is being evaluated right now. */
+export function isConfigLoading(): boolean {
+  return stagedKeyBindingEntries !== null;
+}
+
+function setBuiltin(name: keyof BuiltinShortcuts, enabled: boolean): void {
+  if (typeof enabled !== "boolean") {
+    throw new TypeError(`COMPOSITOR.key.builtin.${name} must be true or false`);
+  }
+  (stagedBuiltin ?? desiredBuiltin)[name] = enabled;
+  if (!stagedBuiltin) {
+    pendingKeyBindingConfig = true;
+  }
+}
+
+const builtinShortcuts: BuiltinShortcuts = {
+  get quit() {
+    return (stagedBuiltin ?? desiredBuiltin).quit;
+  },
+  set quit(enabled) {
+    setBuiltin("quit", enabled);
+  },
+  get reload() {
+    return (stagedBuiltin ?? desiredBuiltin).reload;
+  },
+  set reload(enabled) {
+    setBuiltin("reload", enabled);
+  },
+};
 
 function registrationEntriesTarget(): Map<string, RuntimeKeyBindingConfigEntry> {
   return stagedKeyBindingEntries ?? desiredKeyBindingEntries;
@@ -84,6 +118,7 @@ export const KEY_BINDING_CONTROLLER: KeyBindingController = {
       ...(options?.repeat ? { repeat: true } : {}),
       ...(options?.transparent ? { transparent: true } : {}),
       ...(options?.nonConsuming ? { non_consuming: true } : {}),
+      ...(options?.inhibited ? { inhibited: true } : {}),
     };
 
     registrationEntriesTarget().set(id, entry);
@@ -92,6 +127,14 @@ export const KEY_BINDING_CONTROLLER: KeyBindingController = {
     if (!stagedKeyBindingEntries) {
       pendingKeyBindingConfig = true;
     }
+  },
+  get builtin(): BuiltinShortcuts {
+    return builtinShortcuts;
+  },
+  set builtin(value: Partial<BuiltinShortcuts>) {
+    const { quit = true, reload = true } = value;
+    setBuiltin("quit", quit);
+    setBuiltin("reload", reload);
   },
   isRepeat() {
     if (!bridge) throw new Error("Read key repeat after embedded runtime initialization");
@@ -102,6 +145,12 @@ export const KEY_BINDING_CONTROLLER: KeyBindingController = {
 export function beginKeyBindingRegistration(): void {
   stagedKeyBindingEntries = new Map();
   stagedKeyBindingHandlers = new Map();
+  stagedBuiltin = { quit: true, reload: true };
+}
+
+/** The config failed to load: the built-in shortcuts stay on, whatever it had set so far. */
+export function discardBuiltinShortcuts(): void {
+  stagedBuiltin = { quit: true, reload: true };
 }
 
 export function commitKeyBindingRegistration(): void {
@@ -111,22 +160,27 @@ export function commitKeyBindingRegistration(): void {
 
   desiredKeyBindingEntries = stagedKeyBindingEntries;
   desiredKeyBindingHandlers = stagedKeyBindingHandlers;
+  desiredBuiltin = stagedBuiltin ?? desiredBuiltin;
   stagedKeyBindingEntries = null;
   stagedKeyBindingHandlers = null;
+  stagedBuiltin = null;
   pendingKeyBindingConfig = true;
 }
 
 export function takePendingKeyBindingConfig():
-  | RuntimeKeyBindingConfigEntry[]
+  | { entries: RuntimeKeyBindingConfigEntry[]; builtin: BuiltinShortcuts }
   | undefined {
   if (!pendingKeyBindingConfig) {
     return undefined;
   }
 
   pendingKeyBindingConfig = false;
-  return Array.from(desiredKeyBindingEntries.values())
-    .sort((left, right) => left.id.localeCompare(right.id))
-    .map(cloneConfigEntry);
+  return {
+    entries: Array.from(desiredKeyBindingEntries.values())
+      .sort((left, right) => left.id.localeCompare(right.id))
+      .map(cloneConfigEntry),
+    builtin: { ...desiredBuiltin },
+  };
 }
 
 export function invokeKeyBinding(bindingId: string): boolean {

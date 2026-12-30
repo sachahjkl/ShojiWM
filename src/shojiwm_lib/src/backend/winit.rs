@@ -694,7 +694,8 @@ fn layer_popup_scene_elements(
     output: &Output,
     output_geo: Rectangle<i32, Logical>,
     scale: smithay::utils::Scale<f64>,
-    overlay_only: bool,
+    // Front to back, like the elements.
+    kinds: &[crate::backend::composition::LayerKind],
     configured_popup_effects: &std::collections::HashMap<String, crate::ssd::WindowEffectConfig>,
     surface_policies: &std::collections::HashMap<String, crate::ssd::SurfacePolicy>,
     popup_effect_cache: &mut std::collections::HashMap<
@@ -707,7 +708,8 @@ fn layer_popup_scene_elements(
     >,
     configured_background_effect: Option<&crate::ssd::BackgroundEffectConfig>,
 ) -> Vec<WinitRenderElements> {
-    crate::backend::window::layer_surfaces_for_popup_pass(output, overlay_only)
+    let kinds: Vec<_> = kinds.iter().map(|kind| kind.wlr()).collect();
+    crate::backend::window::layer_surfaces_on(output, &kinds)
         .into_iter()
         .flat_map(|layer_surface| {
             composed_popup_scene_elements(
@@ -1063,10 +1065,15 @@ pub fn init_winit(
                     );
                     // A locked session's surfaces take the new size too.
                     state.configure_session_lock_surfaces();
+                    state.schedule_redraw();
                 }
                 WinitEvent::Input(event) => state.process_input_event(event),
                 WinitEvent::Redraw => {
                     let mut backend = backend.borrow_mut();
+                    // Consumed by this frame; whatever schedules a redraw while it
+                    // renders (an animation step, a decoration refresh) asks for the
+                    // next one.
+                    state.needs_redraw = false;
                     timescope::scope!("winit redraw");
                     sync_winit_damage_tracker(&mut damage_tracker, &output);
                     sync_winit_damage_tracker(&mut blink_damage_tracker, &output);
@@ -1649,8 +1656,8 @@ pub fn init_winit(
                             );
                         }
                     }
-
-                    backend.window().request_redraw();
+                    // The next frame is not requested here: `after_dispatch` asks
+                    // for one when anything (including this frame) scheduled a redraw.
                 }
                 WinitEvent::CloseRequested => {
                     state.shutdown();
@@ -1660,6 +1667,44 @@ pub fn init_winit(
         })?;
 
     Ok(())
+}
+
+/// What the nested loop does after every dispatch, as the tty loop does: frames
+/// are drawn on demand, so nothing else runs this when no frame is coming.
+///
+/// Requesting a frame unconditionally at the end of each one kept an idle nested
+/// session at a full core. A frame is now requested only while `needs_redraw` is
+/// set — client commits, input, animation steps and capture requests all set it,
+/// the same signal the tty backend renders on — and otherwise the loop sleeps.
+pub fn after_dispatch(state: &mut ShojiWM, last_idle_maintenance_at: &mut Instant) {
+    // A frame refreshes the space and the popups itself after it renders; without
+    // one, a destroyed window or popup would linger until the next frame.
+    let maintenance_pending = state.take_tty_maintenance_pending();
+    let _ = state.take_tty_maintenance_reasons();
+    let _ = state.take_event_source_wake_counts();
+    let dispatched_wayland_requests = state.take_wayland_display_dispatched_request_count();
+    if !state.needs_redraw
+        && (maintenance_pending
+            || dispatched_wayland_requests > 0
+            || last_idle_maintenance_at.elapsed() >= Duration::from_secs(1))
+    {
+        let window_count_before_refresh = state.space.elements().count();
+        state.space.refresh();
+        if state.space.elements().count() != window_count_before_refresh {
+            state.schedule_redraw();
+        }
+        state.cleanup_popups_with_debug("winit-idle-maintenance");
+        *last_idle_maintenance_at = Instant::now();
+    }
+
+    if state.needs_redraw
+        && let Some(backend) = state.winit_backend.as_ref()
+    {
+        backend.borrow().window().request_redraw();
+    }
+    // Replies and events queued while dispatching; the frame flushes too, but a
+    // turn without one must not hold them back.
+    let _ = state.display_handle.flush_clients();
 }
 
 smithay::render_elements! {
@@ -4222,7 +4267,9 @@ fn custom_background_framebuffer_effect_elements_for_layer(
                     &scene,
                 )
             }) {
-                Some(texture) => effect_state.set_layer_source(signature, texture),
+                Some(texture) => {
+                    effect_state.set_layer_source(signature, texture, &slot.effect, &scene, scale)
+                }
                 None => return Vec::new(),
             }
         }
@@ -4239,10 +4286,11 @@ fn custom_background_framebuffer_effect_elements_for_layer(
     .inspect_err(|error| warn!(?error, "failed to build layer behind effect"))
     .ok()
     .flatten()
-    .map(|element| {
-        vec![WinitRenderElements::Decoration(
-            decoration::DecorationSceneElements::Backdrop(element),
-        )]
+    .map(|(damage, element)| {
+        vec![
+            WinitRenderElements::Damage(damage),
+            WinitRenderElements::Decoration(decoration::DecorationSceneElements::Backdrop(element)),
+        ]
     })
     .unwrap_or_default()
 }
@@ -5231,7 +5279,7 @@ impl crate::backend::composition::CompositionScene for WinitScene<'_> {
     fn layer_popups(
         &mut self,
         ctx: &crate::backend::composition::SceneContext,
-        overlay_only: bool,
+        kinds: &[crate::backend::composition::LayerKind],
     ) -> Result<Vec<WinitRenderElements>, Box<dyn std::error::Error>> {
         let configured_popup_effects = self.state.configured_popup_effects.clone();
         let configured_popup_surface_policies =
@@ -5242,7 +5290,7 @@ impl crate::backend::composition::CompositionScene for WinitScene<'_> {
             self.output,
             ctx.output_geo,
             ctx.scale,
-            overlay_only,
+            kinds,
             &configured_popup_effects,
             &configured_popup_surface_policies,
             &mut self.state.popup_effect_cache,

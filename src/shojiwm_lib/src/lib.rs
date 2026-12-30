@@ -50,6 +50,7 @@ pub mod lid_switch;
 pub mod log_rate_limit;
 pub mod modifier_tap;
 pub mod num_lock;
+pub mod output_mirror;
 pub mod output_power;
 pub mod plasma_virtual_desktop;
 pub mod plasma_window_management;
@@ -125,6 +126,18 @@ pub fn run(launcher: impl RuntimeLauncher + 'static) -> ExitCode {
             launcher.name()
         );
         return ExitCode::SUCCESS;
+    }
+    if args.init_config {
+        return match launcher.init_config(&args) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Error: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if let Some(command) = args.control_command.clone() {
         return match control_socket::send(command) {

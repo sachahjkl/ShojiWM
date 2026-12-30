@@ -16,7 +16,7 @@ use smithay::{
             protocol::{wl_seat, wl_surface::WlSurface},
         },
     },
-    utils::{Point, Rectangle, Serial, Size},
+    utils::{Rectangle, Serial, Size},
     wayland::{
         compositor::with_states,
         fractional_scale::with_fractional_scale,
@@ -31,7 +31,7 @@ use smithay::{
 
 use crate::{
     grabs::{move_grab::MoveSurfaceGrab, resize_grab::ResizeSurfaceGrab},
-    ssd::{WindowMoveSourceSnapshot, WindowResizeSourceSnapshot},
+    ssd::{InitialManagedPlacement, WindowMoveSourceSnapshot, WindowResizeSourceSnapshot},
     state::ShojiWM,
 };
 use tracing::{debug, info, warn};
@@ -207,9 +207,8 @@ impl XdgShellHandler for ShojiWM {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_surface = surface.wl_surface();
         self.toplevel_drag_toplevel_destroyed(surface.xdg_toplevel());
-        // From the toplevel registry, not the space: a client that disconnects can have its
-        // dead window dropped by `space.refresh()` before this destructor runs, and that
-        // window's taskbar handles must be closed all the same.
+        // The registry keeps the taskbar handles even if space.refresh() already removed
+        // the dead window after a disconnect or early wl_surface destruction.
         let Some(window) = take_xdg_toplevel_window(&mut self.xdg_toplevel_windows, wl_surface)
         else {
             self.remove_window_decoration_negotiation(wl_surface);
@@ -226,7 +225,9 @@ impl XdgShellHandler for ShojiWM {
         let window_id = self.snapshot_window(&window).id;
         // Whether the close became a closing animation. If it did, the runtime's own
         // finalize handshake reports the close; if it did not, nobody else will.
-        let mut promoted = false;
+        // The decoration sweep may have started that animation already, for a window dropped
+        // from the space before this; it took the decoration entry with it.
+        let mut promoted = self.closing_window_snapshots.contains_key(&window_id);
         if let Some(decoration) = decoration.as_ref() {
             if let Err(error) = crate::backend::capture_live_snapshot_for_close(self, &window) {
                 warn!(
@@ -711,23 +712,22 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface) {
             // initial buffer-less commit. Evaluate the TS layout here so the
             // very first configure already carries the final managed size.
             let snapshot = state.snapshot_window(&window);
-            let initial_managed_client_rect =
-                match state.initial_managed_window_client_rect(&snapshot) {
-                    Ok(rect) => rect,
-                    Err(error) => {
-                        warn!(
-                            window_id = snapshot.id,
-                            title = snapshot.title,
-                            app_id = snapshot.app_id,
-                            error = ?error,
-                            "failed to compute initial managed window rect"
-                        );
-                        None
-                    }
-                };
+            let initial_placement = match state.initial_managed_window_placement(&snapshot) {
+                Ok(placement) => placement,
+                Err(error) => {
+                    warn!(
+                        window_id = snapshot.id,
+                        title = snapshot.title,
+                        app_id = snapshot.app_id,
+                        error = ?error,
+                        "failed to compute initial managed window rect"
+                    );
+                    None
+                }
+            };
 
             let toplevel = window.toplevel().unwrap();
-            if let Some(client_rect) = initial_managed_client_rect {
+            if let Some(InitialManagedPlacement { client_rect, .. }) = &initial_placement {
                 toplevel.with_pending_state(|pending| {
                     pending.size = Some(Size::from((client_rect.width, client_rect.height)));
                 });
@@ -743,24 +743,20 @@ pub fn handle_commit(state: &mut ShojiWM, surface: &WlSurface) {
             // The scale of the screen the window opens on, with its first configure. The one
             // given when the client made its fractional-scale object was the focused window's
             // screen, or the first: a window opening on another screen drew its first frames at
-            // that scale, then shrank or grew.
-            let centre = initial_managed_client_rect.as_ref().map(|rect| {
-                Point::<i32, smithay::utils::Logical>::from((
-                    rect.x + rect.width / 2,
-                    rect.y + rect.height / 2,
-                ))
-            });
-            let opening_output = centre
-                .and_then(|centre| {
-                    state.space.outputs().find(|output| {
-                        state
-                            .space
-                            .output_geometry(output)
-                            .is_some_and(|geometry| geometry.contains(centre))
-                    })
-                })
-                .cloned()
-                .or_else(|| state.space.outputs_for_element(&window).first().cloned());
+            // that scale, then shrank or grew. Chosen the way every later frame chooses it, so
+            // the first one drawn does not switch it again.
+            let opening_output = match &initial_placement {
+                Some(placement) => crate::presentation::primary_output_for_rect(
+                    &state.space,
+                    Rectangle::new(
+                        (placement.client_rect.x, placement.client_rect.y).into(),
+                        (placement.client_rect.width, placement.client_rect.height).into(),
+                    ),
+                    placement.visible_outputs.as_deref(),
+                    None,
+                ),
+                None => state.space.outputs_for_element(&window).first().cloned(),
+            };
             if let Some(output) = opening_output {
                 let scale = output.current_scale().fractional_scale();
                 window.with_surfaces(|_, states| {

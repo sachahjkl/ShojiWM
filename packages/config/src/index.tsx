@@ -22,6 +22,8 @@ import {
 import { createWindowGrid } from "./window-grid";
 import { createFlip3D } from "./flip-3d";
 import { createOverview } from "./overview";
+import { createSnapPreview } from "./snap-preview";
+import { installDisplaySettings, type DisplaySettings } from "./displays";
 import { installDragAndDrop } from "./drag-and-drop";
 import { bindLidPolicy } from "./lid-policy";
 import { createWindowComposition, windowStackOrder } from "./window-composition";
@@ -108,9 +110,19 @@ const OVERVIEW = createOverview({
 
 // Drag and drop: the dragged image on a card with the action and the kind of
 // data, flying back when a drop is refused (./drag-and-drop.tsx).
-installDragAndDrop();
+// Clients of the IPC socket are told of it: a client can't know of a drag before
+// it comes over a surface of its own, and shoji-bar-4 gets its shelf ready on
+// its bar. Shells that don't know `dnd.changed` pass over it.
+installDragAndDrop((state) => WORKSPACE_IPC.broadcast("dnd.changed", state));
+
+// Where a dragged window will land (./snap-preview.tsx), drawn here so it
+// shows whichever shell runs.
+const SNAP_PREVIEW = createSnapPreview();
+
 COMPOSITOR.rendering.composition = (output) =>
-  OVERVIEW.compose(output) ?? WINDOW_SWITCHER.compose(output) ?? <DefaultComposition />;
+  OVERVIEW.compose(output) ??
+  WINDOW_SWITCHER.compose(output) ??
+  SNAP_PREVIEW.compose(output) ?? <DefaultComposition />;
 
 // The switcher and the overview draw windows into textures of their own, where
 // there is no backdrop to blur. Window backdrop effects end with this stage so
@@ -127,12 +139,14 @@ const backdropFade = () =>
   });
 const HOT_RELOAD_WINDOW_MANAGER_STATE = "config.hybrid-window-manager";
 const HOT_RELOAD_THEME = "config.md3e-theme";
+const HOT_RELOAD_DISPLAYS = "config.display-settings";
 
 COMPOSITOR.onDisable((event) => {
   if (event.isReloading) {
     const snapshot = HYBRID_WINDOW_MANAGER.snapshot();
     event.persist(HOT_RELOAD_WINDOW_MANAGER_STATE, snapshot);
     event.persist(HOT_RELOAD_THEME, currentScheme.peek());
+    event.persist(HOT_RELOAD_DISPLAYS, DISPLAY_SETTINGS.snapshot());
   }
   HYBRID_WINDOW_MANAGER.dispose();
 });
@@ -143,6 +157,7 @@ COMPOSITOR.onEnable((event) => {
     if (theme) {
       setTheme(theme);
     }
+    DISPLAY_SETTINGS.restore(event.restore<DisplaySettings>(HOT_RELOAD_DISPLAYS));
     const snapshot = event.restore<
       ReturnType<typeof HYBRID_WINDOW_MANAGER.snapshot>
     >(HOT_RELOAD_WINDOW_MANAGER_STATE);
@@ -162,8 +177,13 @@ COMPOSITOR.onEnable((event) => {
 //   windows.activate         { windowId: string }                  (command)
 //   dock.proximity           { monitor: string, inside: bool }    (broadcast)
 //   theme.set                { dark, primary, surface, ... }       (command)
+//   displays.*               the display settings, see ./displays.ts
 // ---------------------------------------------------------------------------
 const WORKSPACE_IPC = createIpcServer();
+
+// Display settings changed in the shell, laid over the ones of
+// `COMPOSITOR.output.configure` below, which stay the defaults (./displays.ts).
+const DISPLAY_SETTINGS = installDisplaySettings(WORKSPACE_IPC);
 let lastWorkspacesJson = "";
 let workspaceBroadcastQueued = false;
 
@@ -362,8 +382,9 @@ function updateDockProximity(monitor: string, inside: boolean) {
   WORKSPACE_IPC.broadcast("dock.proximity", { monitor, inside });
 }
 
-// Snap-zone preview: broadcast the active snap rect (floating edge zones, or the
-// opened tiling slot) to the bar, which renders the rounded preview overlay.
+// Snap-zone preview: the active snap rect (floating edge zones, or the opened
+// tiling slot), drawn by SNAP_PREVIEW and also sent to shells that want to
+// draw their own:
 //   snap.preview  { monitor, rect: {x,y,w,h} | null, kind: "floating"|"tiling" }
 let lastSnapJson = "";
 HYBRID_WINDOW_MANAGER.setSnapPreviewBroadcaster((preview) => {
@@ -372,6 +393,7 @@ HYBRID_WINDOW_MANAGER.setSnapPreviewBroadcaster((preview) => {
     return;
   }
   lastSnapJson = json;
+  SNAP_PREVIEW.update(preview);
   WORKSPACE_IPC.broadcast("snap.preview", preview);
 });
 
@@ -380,6 +402,7 @@ HYBRID_WINDOW_MANAGER.setWorkspaceChangeBroadcaster(() => {
 });
 
 COMPOSITOR.onDisable(() => {
+  DISPLAY_SETTINGS.dispose();
   WORKSPACE_IPC.close();
 });
 
@@ -388,10 +411,12 @@ COMPOSITOR.process.once("fcitx5", {
   runPolicy: "once-per-session",
 });
 
-// The session's shell: shoji-bar-4 (~/.config/shoji-bar-4), the bar, dock,
-// panels, launcher, notifications and wallpaper, in the same Material 3
-// Expressive style. It sends its color scheme here (`theme.set`).
-const SHELL = "~/.config/shoji-bar-4/target/release/shoji-bar-4";
+// The session's shell: shoji-bar-4, the bar, dock, panels, launcher,
+// notifications and wallpaper, in the same Material 3 Expressive style. It
+// sends its color scheme here (`theme.set`). Your own build in
+// ~/.config/shoji-bar-4 goes first, then an installed one (PATH).
+const SHELL =
+  '"$(command -v ~/.config/shoji-bar-4/target/release/shoji-bar-4 || echo shoji-bar-4)"';
 COMPOSITOR.process.once("shell", {
   command: `exec ${SHELL}`,
   runPolicy: "once-per-session",
@@ -416,6 +441,19 @@ COMPOSITOR.process.service("cliphist-image", {
   command: ["wl-paste", "--type", "image", "--watch", "cliphist", "store"],
   restart: "on-exit",
 });
+
+// Shortcuts built into the compositor. `false` turns one off.
+COMPOSITOR.key.builtin = {
+  quit: true, // Super+Shift+Q
+  reload: true, // Super+Shift+R
+};
+// To use other keys, turn them off above and bind your own:
+// COMPOSITOR.key.bind("quit", "Super+Ctrl+Q", () => {
+//   COMPOSITOR.quit();
+// });
+// COMPOSITOR.key.bind("reload", "Super+Ctrl+R", () => {
+//   COMPOSITOR.reload();
+// });
 
 COMPOSITOR.key.bind("terminal", "Super+T", () => {
   COMPOSITOR.process.spawn({ command: ["kitty"] });
@@ -504,17 +542,29 @@ COMPOSITOR.key.bind("toggle-focused-window-maximize", "Super+M", () => {
 COMPOSITOR.key.bind("toggle-focused-window-fullscreen", "Super+F", () => {
   HYBRID_WINDOW_MANAGER.toggleFocusedWindowFullscreen();
 });
-COMPOSITOR.key.bind("tile-focus-left-quick", "Super+Left", () => {
+// Tiling keys. Super+arrows stay on this monitor: focus stops at the end of
+// the row. Ctrl adds force: at the end of the row it breaks through to the
+// monitor beside (by where the outputs are placed), and up/down switch
+// workspaces. Shift carries the focused window along.
+// Keyboard focus takes the cursor to the window it lands on (Hyprland's warp);
+// `false` leaves the cursor where it is.
+HYBRID_WINDOW_MANAGER.warpCursorOnKeyboardFocus = true;
+COMPOSITOR.key.bind("tile-focus-left", "Super+Left", () => {
   HYBRID_WINDOW_MANAGER.focusTile(-1);
 });
-COMPOSITOR.key.bind("tile-focus-right-quick", "Super+Right", () => {
+COMPOSITOR.key.bind("tile-focus-right", "Super+Right", () => {
   HYBRID_WINDOW_MANAGER.focusTile(1);
 });
-COMPOSITOR.key.bind("tile-focus-left", "Super+Ctrl+Left", () => {
-  HYBRID_WINDOW_MANAGER.focusTile(-1);
+// The two tiles nearest the middle of the screen side by side, half each; one
+// alone on it (maximized) gets half of it.
+COMPOSITOR.key.bind("tile-halve", "Super+H", () => {
+  HYBRID_WINDOW_MANAGER.halveMiddleTiles();
 });
-COMPOSITOR.key.bind("tile-focus-right", "Super+Ctrl+Right", () => {
-  HYBRID_WINDOW_MANAGER.focusTile(1);
+COMPOSITOR.key.bind("tile-focus-left-or-monitor", "Super+Ctrl+Left", () => {
+  HYBRID_WINDOW_MANAGER.focusTileOrMonitor(-1);
+});
+COMPOSITOR.key.bind("tile-focus-right-or-monitor", "Super+Ctrl+Right", () => {
+  HYBRID_WINDOW_MANAGER.focusTileOrMonitor(1);
 });
 COMPOSITOR.key.bind("tile-move-left", "Super+Shift+Left", () => {
   HYBRID_WINDOW_MANAGER.moveFocusedTile(-1);
@@ -522,6 +572,14 @@ COMPOSITOR.key.bind("tile-move-left", "Super+Shift+Left", () => {
 });
 COMPOSITOR.key.bind("tile-move-right", "Super+Shift+Right", () => {
   HYBRID_WINDOW_MANAGER.moveFocusedTile(1);
+  scheduleWorkspaceBroadcast();
+});
+COMPOSITOR.key.bind("tile-move-left-or-monitor", "Super+Ctrl+Shift+Left", () => {
+  HYBRID_WINDOW_MANAGER.moveFocusedTileOrMonitor(-1);
+  scheduleWorkspaceBroadcast();
+});
+COMPOSITOR.key.bind("tile-move-right-or-monitor", "Super+Ctrl+Shift+Right", () => {
+  HYBRID_WINDOW_MANAGER.moveFocusedTileOrMonitor(1);
   scheduleWorkspaceBroadcast();
 });
 COMPOSITOR.key.bind("window-move-workspace-prev", "Super+Shift+Up", () => {
@@ -533,11 +591,11 @@ COMPOSITOR.key.bind("window-move-workspace-next", "Super+Shift+Down", () => {
   scheduleWorkspaceBroadcast();
 });
 COMPOSITOR.key.bind("workspace-prev", "Super+Ctrl+Up", () => {
-  HYBRID_WINDOW_MANAGER.switchWorkspace(-1);
+  HYBRID_WINDOW_MANAGER.switchWorkspace(-1, { warpCursor: true });
   scheduleWorkspaceBroadcast();
 });
 COMPOSITOR.key.bind("workspace-next", "Super+Ctrl+Down", () => {
-  HYBRID_WINDOW_MANAGER.switchWorkspace(1);
+  HYBRID_WINDOW_MANAGER.switchWorkspace(1, { warpCursor: true });
   scheduleWorkspaceBroadcast();
 });
 
@@ -611,7 +669,8 @@ COMPOSITOR.output.configure((context) => {
     display["eDP-2"] = { mode: "disabled" };
   }
 
-  return display;
+  // What was chosen in the shell's display settings goes over all this.
+  return DISPLAY_SETTINGS.overlay(display, context.connected);
 });
 
 COMPOSITOR.input.configure((input, _context) => {
@@ -680,8 +739,11 @@ const LAYER_BLUR_MASK = compileLayerEffect({
   // to the layer's own alpha), so the pipeline's alpha must survive the
   // finish/display passes instead of being forced opaque.
   alpha: "preserve",
-  // As for BACKGROUND_BLUR; the mask itself stays at full resolution.
-  optimize: { lowResolutionInput: "auto" },
+  // lowResolutionInput: as for BACKGROUND_BLUR; the mask itself stays at full
+  // resolution. partialRedraw: a change in a bar or panel redraws only that
+  // part of it. A shader that reads further away than its own pixel needs a
+  // damagePadding of that distance.
+  optimize: { lowResolutionInput: "auto", partialRedraw: true },
   pipeline: [
     dualKawaseBlur({ radius: 4, passes: 2, scale: 0.25 }),
     shaderStage(loadShader("./src/effect/layer-blur-mask.frag"), {
@@ -837,6 +899,7 @@ COMPOSITOR.event.onGestureSwipe((event) => {
 
 COMPOSITOR.event.onOutputChange((event) => {
   HYBRID_WINDOW_MANAGER.onOutputChange(event);
+  DISPLAY_SETTINGS.outputsChanged();
   scheduleWorkspaceBroadcast();
 });
 

@@ -44,7 +44,10 @@ use shojiwm_lib::{
 
 use crate::{
     animation::TimerHandle,
-    compositor::{DisableEvent, EnableEvent, InputChangeEvent, OutputChangeEvent, SurfaceRef},
+    compositor::{
+        DisableEvent, EnableEvent, GesturePinchEvent, InputChangeEvent, OutputChangeEvent,
+        SurfaceRef,
+    },
     effect::{Effect, SurfaceEffects},
     output_composition::OutputStack,
     reactive::{Observer, Scope, Signal},
@@ -86,7 +89,7 @@ pub(crate) struct Listeners {
     pub pointer_move_async: Vec<RefListener<PointerMoveEventSnapshot>>,
     pub gesture_swipe: Vec<RefListener<GestureSwipeEventSnapshot>>,
     pub gesture_swipe_async: Vec<RefListener<GestureSwipeEventSnapshot>>,
-    pub gesture_pinch: Vec<RefListener<shojiwm_lib::ssd::GesturePinchEventSnapshot>>,
+    pub gesture_pinch: Vec<RefListener<GesturePinchEvent>>,
     pub gesture_pinch_async: Vec<RefListener<shojiwm_lib::ssd::GesturePinchEventSnapshot>>,
     pub pointer_region:
         Vec<RefListener<shojiwm_lib::runtime_pointer_region::PointerRegionEventSnapshot>>,
@@ -149,6 +152,7 @@ pub(crate) struct Registry {
     pub render_gpu: Option<RenderGpuFn>,
     pub key_bindings: Vec<RuntimeKeyBindingEntry>,
     pub key_handlers: HashMap<String, Rc<dyn Fn()>>,
+    pub builtin_shortcuts: shojiwm_lib::runtime_key_binding::BuiltinShortcuts,
     pub window_move_modifier: Option<String>,
     pub window_resize_modifier: Option<String>,
     pub pointer_regions: Vec<shojiwm_lib::runtime_pointer_region::PointerRegionSpec>,
@@ -465,6 +469,7 @@ pub(crate) fn publish_pending() {
             messages.push(HostMessage::KeyBindings(
                 shojiwm_lib::runtime_key_binding::RuntimeKeyBindingConfigUpdate {
                     entries: registry.key_bindings.clone(),
+                    builtin: registry.builtin_shortcuts,
                 },
             ));
         }

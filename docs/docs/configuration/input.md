@@ -68,8 +68,7 @@ input.global = {
 
 `numLock` sets the Num Lock state once per session, when the compositor first
 applies a config with it. Later config reloads and new keyboards do not change
-it, so a toggle you make with the key stays. A keymap change (a reload, or
-another `layout`) keeps the current state.
+it, so a toggle you make with the key stays.
 
 - `"on"` / `"off"`: start with Num Lock on or off.
 - `"restore"`: start with the state the previous session ended with. The
@@ -77,9 +76,14 @@ another `layout`) keeps the current state.
   (`~/.local/state/shoji_wm/num-lock` when `XDG_STATE_HOME` is unset). If the
   file does not exist yet, Num Lock stays as it is.
 
-Without `numLock`, the compositor does not touch Num Lock. Only
+Without `numLock`, a session starts with Num Lock off. Only
 `input.global.keyboard.numLock` is read: all keyboards share one Num Lock
 state, so a per-device value has no effect.
+
+Caps Lock and Num Lock stay as they are when the keymap changes, with or
+without `numLock`: a config reload with another `layout`, typing on a
+keyboard with a `layout` of its own, and the session's keymap coming back
+after a virtual keyboard (`wtype`) typed with its own.
 
 ```ts
 input.global = {
@@ -174,8 +178,9 @@ listener also runs when only that window changes.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `pointerAccel` | `number` | Acceleration speed, `-1.0`…`1.0` |
-| `accelProfile` | `"adaptive" \| "flat"` | Acceleration curve (`"flat"` = 1:1, no accel) |
+| `pointerAccel` | `number` | Acceleration speed, `-1.0`…`1.0` (ignored with `"custom"`) |
+| `accelProfile` | `"adaptive" \| "flat" \| "custom"` | Acceleration curve (`"flat"` = 1:1, no accel; `"custom"` = the curves of `customAccel`) |
+| `customAccel` | `InputCustomAccel` | Curves of the custom profile, see below |
 | `naturalScroll` | `boolean` | Reverse scroll direction |
 | `leftHanded` | `boolean` | Swap left/right buttons |
 | `middleEmulation` | `boolean` | Emulate middle click via left+right |
@@ -183,6 +188,43 @@ listener also runs when only that window changes.
 ```ts
 input.global = {pointer: {accelProfile: 'flat', pointerAccel: 0.0}};
 ```
+
+### Custom acceleration curves
+
+`accelProfile: "custom"` is libinput's custom profile: you give the curve as
+points and ShojiWM passes them to libinput as they are. `customAccel` has a
+curve per kind of movement, each optional:
+
+| Field | Movement |
+| --- | --- |
+| `motion` | Pointer motion |
+| `scroll` | Scrolling (wheel, touchpad) |
+| `fallback` | Any movement without a curve of its own |
+
+A curve is `{step, points}`: `points[i]` is the pointer speed at the device
+speed `i * step` (device units per millisecond), and libinput interpolates
+between the points. It takes 2 to 64 points, each from 0 to 10000, and a `step`
+above 0 and at most 10000. A curve outside these limits, or with `NaN` in it, is
+skipped with a warning in the log; with no valid curve the device keeps the
+acceleration it had. Matching the numbers to your mouse's DPI is up to you.
+
+```ts
+input.global = {
+  pointer: {
+    accelProfile: 'custom',
+    customAccel: {
+      // About 1:1 when slow, a little over 2x when fast.
+      motion: {step: 0.5, points: [0, 0.5, 1.1, 1.9, 2.9, 4.1, 5.5, 7.5]},
+    },
+  },
+};
+```
+
+A device's `customAccel` replaces the global one as a whole. This needs
+libinput 1.23 or newer. A shell that lets you edit the curve can send it to
+your config over the IPC socket (`createIpcServer()` from `shoji_wm/ipc`, see
+[Processes & Environment](./processes-and-env.md)), and the config puts it
+here.
 
 ## Touchpad settings
 
@@ -198,8 +240,8 @@ so every `pointer` field is also valid here, plus:
 | `scrollFactor` | `number` | Scroll speed multiplier |
 | `disableWhileTyping` | `boolean` | Ignore the pad while typing |
 
-…plus all pointer fields (`pointerAccel`, `accelProfile`, `naturalScroll`,
-`leftHanded`, `middleEmulation`).
+…plus all pointer fields (`pointerAccel`, `accelProfile`, `customAccel`,
+`naturalScroll`, `leftHanded`, `middleEmulation`).
 
 ```ts
 input.global = {

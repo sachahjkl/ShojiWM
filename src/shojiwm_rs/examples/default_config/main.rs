@@ -14,6 +14,7 @@ mod drag_and_drop;
 mod flip_3d;
 mod island_glass;
 mod lid_policy;
+mod snap_preview;
 mod window_animation;
 mod window_grid;
 mod window_manager;
@@ -49,12 +50,13 @@ use crate::{
     drag_and_drop::install_drag_and_drop,
     flip_3d::create_flip_3d,
     island_glass::island_glass,
+    snap_preview::SnapPreviewOverlay,
     window_grid::create_window_grid,
     window_manager::{
-        TITLEBAR_HEIGHT, WINDOW_BORDER_PX, WINDOW_STATE_FULLSCREEN,
+        TITLEBAR_HEIGHT, WINDOW_BORDER_PX, WINDOW_STATE_FULLSCREEN, WINDOW_STATE_MAXIMIZED,
         WINDOW_STATE_MINIMIZE_VISUAL_IDLE, WINDOW_STATE_MINIMIZED, WINDOW_STATE_RECT,
-        WINDOW_STATE_TILE_DRAGGING, WINDOW_STATE_TILE_REORDERING, WINDOW_STATE_TILED,
-        WINDOW_STATE_VISIBLE_OUTPUTS, WINDOW_STATE_WORKSPACE_OFFSET_Y,
+        WINDOW_STATE_SNAP_ZONE, WINDOW_STATE_TILE_DRAGGING, WINDOW_STATE_TILE_REORDERING,
+        WINDOW_STATE_TILED, WINDOW_STATE_VISIBLE_OUTPUTS, WINDOW_STATE_WORKSPACE_OFFSET_Y,
         WINDOW_STATE_WORKSPACE_OPACITY, WINDOW_STATE_WORKSPACE_TILED,
         WINDOW_STATE_WORKSPACE_VISIBLE, WindowManager, WorkspaceGestureSpeed, output_rect,
     },
@@ -191,15 +193,20 @@ fn setup() {
     // Drag and drop: the dragged image on a card with the action and the
     // kind of data, flying back when a drop is refused (drag_and_drop.rs).
     install_drag_and_drop();
+    // Where a dragged window will land (snap_preview.rs), drawn here so it
+    // shows whichever shell runs.
+    let snap_preview = SnapPreviewOverlay::new();
     {
         let switcher = switcher.clone();
+        let snap_preview = snap_preview.clone();
         COMPOSITOR.rendering.composition(move |output| {
             switcher
                 .compose(output)
+                .or_else(|| snap_preview.compose(output))
                 .unwrap_or_else(OutputStack::default_stacking)
         });
     }
-    let ipc = setup_ipc(&wm);
+    let ipc = setup_ipc(&wm, &snap_preview);
     setup_processes();
     setup_key_bindings(&wm, &ipc, &switcher);
     setup_outputs_and_input();
@@ -287,7 +294,7 @@ impl Ipc {
     }
 }
 
-fn setup_ipc(wm: &WindowManager) -> Ipc {
+fn setup_ipc(wm: &WindowManager, snap_preview: &SnapPreviewOverlay) -> Ipc {
     let server = match IpcServer::new() {
         Ok(server) => Some(server),
         Err(error) => {
@@ -458,9 +465,11 @@ fn setup_ipc(wm: &WindowManager) -> Ipc {
         }
     }
 
-    // Snap-zone preview: the bar draws the rounded overlay.
+    // Snap-zone preview: drawn by `snap_preview`, and also sent to shells
+    // that want to draw their own.
     {
         let ipc = ipc.clone();
+        let snap_preview = snap_preview.clone();
         wm.set_snap_preview_broadcaster(move |preview| {
             let payload = json!({
                 "monitor": preview.monitor,
@@ -474,6 +483,7 @@ fn setup_ipc(wm: &WindowManager) -> Ipc {
                 return;
             }
             *ipc.last_snap.borrow_mut() = encoded;
+            snap_preview.update(preview);
             ipc.broadcast("snap.preview", payload);
         });
     }
@@ -522,6 +532,15 @@ fn spawn(command: &str) {
 }
 
 fn setup_key_bindings(wm: &WindowManager, ipc: &Ipc, switcher: &WindowSwitcher) {
+    // Shortcuts built into the compositor; `false` turns one off.
+    COMPOSITOR.key.set_builtin(BuiltinShortcuts {
+        quit: true,   // Super+Shift+Q
+        reload: true, // Super+Shift+R
+    });
+    // To use other keys, turn them off above and bind your own:
+    // COMPOSITOR.key.bind("quit", "Super+Ctrl+Q", || COMPOSITOR.quit());
+    // COMPOSITOR.key.bind("reload", "Super+Ctrl+R", || COMPOSITOR.reload());
+
     COMPOSITOR.key.bind("terminal", "Super+T", || {
         COMPOSITOR.process.spawn(Command::exec(["kitty"]));
     });
@@ -623,24 +642,52 @@ fn setup_key_bindings(wm: &WindowManager, ipc: &Ipc, switcher: &WindowSwitcher) 
     bind("toggle-focused-window-fullscreen", "Super+F", false, |wm| {
         wm.toggle_focused_window_fullscreen()
     });
-    bind("tile-focus-left-quick", "Super+Left", false, |wm| {
+    // Tiling keys. Super+arrows stay on this monitor: focus stops at the end
+    // of the row. Ctrl adds force: at the end of the row it breaks through to
+    // the monitor beside (by where the outputs are placed), and up/down switch
+    // workspaces. Shift carries the focused window along.
+    // Keyboard focus takes the cursor to the window it lands on (Hyprland's
+    // warp); `false` leaves the cursor where it is.
+    ipc.wm.with(|wm| wm.warp_cursor_on_keyboard_focus = true);
+    bind("tile-focus-left", "Super+Left", false, |wm| {
         wm.focus_tile(-1)
     });
-    bind("tile-focus-right-quick", "Super+Right", false, |wm| {
+    bind("tile-focus-right", "Super+Right", false, |wm| {
         wm.focus_tile(1)
     });
-    bind("tile-focus-left", "Super+Ctrl+Left", false, |wm| {
-        wm.focus_tile(-1)
-    });
-    bind("tile-focus-right", "Super+Ctrl+Right", false, |wm| {
-        wm.focus_tile(1)
-    });
+    // The two tiles nearest the middle of the screen side by side, half each;
+    // one alone on it (maximized) gets half of it.
+    bind("tile-halve", "Super+H", false, |wm| wm.halve_middle_tiles());
+    bind(
+        "tile-focus-left-or-monitor",
+        "Super+Ctrl+Left",
+        false,
+        |wm| wm.focus_tile_or_monitor(-1),
+    );
+    bind(
+        "tile-focus-right-or-monitor",
+        "Super+Ctrl+Right",
+        false,
+        |wm| wm.focus_tile_or_monitor(1),
+    );
     bind("tile-move-left", "Super+Shift+Left", true, |wm| {
         wm.move_focused_tile(-1)
     });
     bind("tile-move-right", "Super+Shift+Right", true, |wm| {
         wm.move_focused_tile(1)
     });
+    bind(
+        "tile-move-left-or-monitor",
+        "Super+Ctrl+Shift+Left",
+        true,
+        |wm| wm.move_focused_tile_or_monitor(-1),
+    );
+    bind(
+        "tile-move-right-or-monitor",
+        "Super+Ctrl+Shift+Right",
+        true,
+        |wm| wm.move_focused_tile_or_monitor(1),
+    );
     bind("window-move-workspace-prev", "Super+Shift+Up", true, |wm| {
         wm.move_focused_window_to_workspace(-1)
     });
@@ -651,10 +698,10 @@ fn setup_key_bindings(wm: &WindowManager, ipc: &Ipc, switcher: &WindowSwitcher) 
         |wm| wm.move_focused_window_to_workspace(1),
     );
     bind("workspace-prev", "Super+Ctrl+Up", true, |wm| {
-        wm.switch_workspace(-1)
+        wm.switch_workspace_by_key(-1)
     });
     bind("workspace-next", "Super+Ctrl+Down", true, |wm| {
-        wm.switch_workspace(1)
+        wm.switch_workspace_by_key(1)
     });
 
     let fps_counter = Rc::new(std::cell::Cell::new(false));
@@ -799,7 +846,7 @@ fn setup_effects(switcher: &WindowSwitcher) {
         .effect
         .background_with(move || (!blur_suspended.get()).then(|| background_blur.clone()));
 
-    let layer_blur_mask = SurfaceEffect::new(masked_blur(layer_source(), 24));
+    let layer_blur_mask = SurfaceEffect::new(masked_blur(layer_source(), 24).partial_redraw(true));
     let island = island_glass();
     COMPOSITOR
         .effect
@@ -997,8 +1044,14 @@ fn setup_composition(wm: &WindowManager, switcher: &WindowSwitcher) {
         });
         let force_rect_size =
             memo(move || window.is_resizable().get() && !window.is_transient().get());
-        // Force no corner rounding by CSD.
-        let tiled = true;
+        // Clients draw square corners and no shadow of their own while tiled. Not for floating
+        // windows: GTK 4 remembers a window's size only untiled.
+        let tiled = {
+            let tile = window.state(&WINDOW_STATE_TILED);
+            let snap_zone = window.state(&WINDOW_STATE_SNAP_ZONE);
+            let maximized = window.state(&WINDOW_STATE_MAXIMIZED);
+            memo(move || tile.get() || snap_zone.get().is_some() || maximized.get() || fullscreen)
+        };
 
         let z_index = {
             let wm = wm.clone();
@@ -1059,12 +1112,12 @@ fn setup_composition(wm: &WindowManager, switcher: &WindowSwitcher) {
                 }]
             }
         });
-        let frame = || {
+        let frame = |radius: f64| {
             WindowBorder::new()
                 .style(
                     Style::new()
                         .border(WINDOW_BORDER_PX, border_color)
-                        .border_radius(10.0)
+                        .border_radius(radius)
                         .box_shadow(window_shadow)
                         .background(hex("#10131900"))
                         .padding(0.0),
@@ -1072,11 +1125,12 @@ fn setup_composition(wm: &WindowManager, switcher: &WindowSwitcher) {
                 .resize_hit_area(8, 14)
         };
 
-        // Client-side decorations: just the border.
+        // Client-side decorations: just the border, no tighter inside than libadwaita's corners
+        // (15), or a gap shows between the two.
         if use_client_decoration {
             return managed
                 .z_index(z_index)
-                .child(frame().child(ClientWindow::new()));
+                .child(frame(17.0).child(ClientWindow::new()));
         }
 
         // No backdrop effects while the window switcher shows the windows as
@@ -1085,7 +1139,7 @@ fn setup_composition(wm: &WindowManager, switcher: &WindowSwitcher) {
         let blur_suspended = switcher.blur_suspended().get();
         managed
             .z_index(z_index)
-            .child(frame().child(Flex::row().child(decorated_contents(
+            .child(frame(10.0).child(Flex::row().child(decorated_contents(
                 window,
                 is_terminal,
                 (!blur_suspended).then_some(&switcher),
@@ -1408,6 +1462,7 @@ mod tests {
             hdr_supported: false,
             hdr_capabilities: None,
             hdr: None,
+            vrr_supported: false,
             hdmi: None,
         }
     }
@@ -1545,11 +1600,34 @@ mod tests {
         );
         assert!(second.x > first.x, "{first:?} {second:?}");
 
+        // Half of the screen each, the gap between them included.
+        assert!(
+            runtime
+                .invoke_key_binding("tile-halve", now as u64)
+                .unwrap()
+                .invoked
+        );
+        settle(&mut runtime, &mut now, &["w1", "w2"]);
+        let [first, second] = ["w1", "w2"].map(|id| {
+            runtime
+                .evaluate_cached_window(id, None, now as u64, true)
+                .unwrap()
+                .managed_window
+                .rect
+                .unwrap()
+        });
+        let half = (1920.0 - 24.0 - 12.0) / 2.0;
+        assert_eq!((first.x, first.width), (12.0, half));
+        assert_eq!((second.x, second.width), (12.0 + half + 12.0, half));
+
         // Keyboard navigation and workspace switching run without trouble.
         for binding in [
             "tile-focus-left",
             "tile-focus-right",
+            "tile-focus-left-or-monitor",
+            "tile-focus-right-or-monitor",
             "tile-move-left",
+            "tile-move-right-or-monitor",
             "workspace-next",
             "workspace-prev",
         ] {

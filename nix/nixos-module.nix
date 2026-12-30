@@ -34,14 +34,13 @@ let
   # It has a name of its own, so that `shoji_wm` in a terminal stays the plain program.
   niceWrapper = "shoji_wm-nice";
   niceSession = pkgs.runCommand "shojiwm-nice-session" { passthru.providedSessions = [ "shojiwm" ]; } ''
-    install -Dm755 ${../dist/shojiwm-session} "$out/bin/shojiwm-session"
+    install -Dm755 ${shojiPackage}/bin/shojiwm-session "$out/bin/shojiwm-session"
     substituteInPlace "$out/bin/shojiwm-session" \
-      --replace-fail "shoji_wm=/usr/bin/shoji_wm" "shoji_wm=${config.security.wrapperDir}/${niceWrapper}"
-    patchShebangs "$out/bin"
+      --replace-fail "${shojiPackage}/bin/shoji_wm" "${config.security.wrapperDir}/${niceWrapper}"
     install -Dm644 ${shojiPackage}/share/wayland-sessions/shojiwm.desktop \
       "$out/share/wayland-sessions/shojiwm.desktop"
     substituteInPlace "$out/share/wayland-sessions/shojiwm.desktop" \
-      --replace-fail "${shojiPackage}/bin/shoji_wm --tty" "$out/bin/shojiwm-session"
+      --replace-fail "${shojiPackage}/bin/shojiwm-session" "$out/bin/shojiwm-session"
   '';
 in
 {
@@ -86,9 +85,9 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Whether to initialize ShojiWM TypeScript config for selected users
-        during system activation. Existing src/index.tsx files are kept, while
-        the shoji_wm package symlink is refreshed on every activation.
+        Whether to create the ShojiWM config for selected users during system
+        activation. ShojiWM creates it on its first start too, so this is only
+        needed to have it earlier. An existing config is kept.
       '';
     };
 
@@ -225,9 +224,16 @@ in
         };
     };
 
-    # Do not redefine xdg-desktop-portal-shojiwm under systemd.user.services:
-    # shojiPackage already installs share/systemd/user/xdg-desktop-portal-shojiwm.service,
-    # and a NixOS service definition overrides PATH with its minimal default
-    # (which lacks sh and session tools).
+    # shojiPackage already installs xdg-desktop-portal-shojiwm.service, so the service is
+    # not defined again here. These two options only shape what a user's own settings for it
+    # (e.g. environment.SHOJIWM_PORTAL_PICKER) turn into:
+    systemd.user.services.xdg-desktop-portal-shojiwm = lib.mkIf cfg.portal.enable {
+      # A drop-in for the packaged unit. NixOS would otherwise write a unit of its own, which
+      # hides the packaged one and has no ExecStart.
+      overrideStrategy = "asDropin";
+      # Keep the PATH of the user's session, which programs started by the portal need.
+      # NixOS would otherwise replace it with a minimal one.
+      enableDefaultPath = false;
+    };
   };
 }

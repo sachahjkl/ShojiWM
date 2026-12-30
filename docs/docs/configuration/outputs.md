@@ -58,6 +58,11 @@ display['eDP-2'] = {mode: 'disabled'};
 
 `mode` may be omitted for an extend entry (it is the default).
 
+A mirror shows what its source shows: windows, bars, panels and the lock screen.
+Clients do not see it as an output, so bars and wallpapers do not open on it. It
+takes the size of its source and does not scale: give the source a `resolution`
+that both displays have, or part of the picture is cut off.
+
 If the configuration turns off every connected output, one of them stays on.
 
 ### `resolution`
@@ -252,6 +257,10 @@ Notes:
 - `SHOJI_HDR_OUTPUTS=eDP-1` (or `all`) turns HDR on without a config, and
   `SHOJI_SDR_NITS` sets the default for `hdr.sdrLuminance` on outputs without a
   backlight.
+- Outputs are scanned out with 8 bits per color, which lets Intel GPUs compress
+  the framebuffer (FBC) and save power. An output switches to 10 bits while it
+  runs HDR or has an `icc` profile, and back when it no longer does.
+  `SHOJI_FORCE_10BIT` keeps every output at 10 bits.
 
 ### Color profile (`icc`)
 
@@ -279,6 +288,8 @@ How it works:
 Notes:
 
 - The profile applies while the output runs SDR; an output in HDR ignores it.
+- The output is scanned out with 10 bits per color while it has a profile, so
+  the conversion does not add banding.
 - It is read when the config is evaluated. After replacing the file, reload the
   config. A profile that cannot be read is logged and ignored.
 - The output goes through one extra conversion pass, as in HDR, so a fullscreen
@@ -292,7 +303,8 @@ With `vrr: true` the panel waits for each frame instead of refreshing at a fixed
 rate (adaptive sync, FreeSync, G-Sync Compatible), so games and video below the
 panel's refresh rate do not stutter. Tty only, and only on outputs whose
 connector reports `vrr_capable`; others log a warning and stay fixed. Switching
-it can cost a modeset on some drivers. Default `false`.
+it can cost a modeset on some drivers. Default `false`. Whether an output can do
+it is `vrrSupported` in its `OutputInfo`.
 
 ```ts
 display['DP-1'] = {vrr: true};

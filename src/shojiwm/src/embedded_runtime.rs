@@ -106,6 +106,8 @@ pub enum NativeCompositionRequest {
         request_id: u64,
         #[serde(rename = "windowId")]
         window_id: String,
+        /// Absent, not `null`, without one (a closing window): the runtime tells the two apart.
+        #[serde(skip_serializing_if = "Option::is_none")]
         snapshot: Option<WaylandWindowSnapshot>,
         #[serde(rename = "forceFullReevaluation")]
         force_full_reevaluation: bool,
@@ -502,6 +504,7 @@ pub struct NativeInteractionResponse {
     pub request_id: u64,
     pub kind: NativeInteractionKind,
     pub invoked: bool,
+    pub consumed: bool,
     pub dirty: bool,
     pub dirty_window_ids: Vec<String>,
     pub dirty_managed_window_ids: Vec<String>,
@@ -525,6 +528,8 @@ struct WireNativeInteractionResponse {
     request_id: u64,
     kind: String,
     invoked: bool,
+    #[serde(default)]
+    consumed: bool,
     dirty: bool,
     dirty_window_ids: Vec<String>,
     #[serde(default)]
@@ -1428,6 +1433,7 @@ impl ShojiRuntimeBridge {
                     request_id: response.request_id,
                     kind,
                     invoked: response.invoked,
+                    consumed: response.consumed,
                     dirty: response.dirty,
                     dirty_window_ids: response.dirty_window_ids,
                     dirty_managed_window_ids: response.dirty_managed_window_ids,
@@ -2640,6 +2646,22 @@ fn op_shoji_power(
     Ok(())
 }
 
+/// `COMPOSITOR.quit`.
+#[op2(fast)]
+fn op_shoji_quit(state: &mut OpState) {
+    if let Some(host) = isolate_host(state) {
+        host.send(shojiwm_lib::runtime_api::HostMessage::Quit);
+    }
+}
+
+/// `COMPOSITOR.reload`.
+#[op2(fast)]
+fn op_shoji_reload(state: &mut OpState) {
+    if let Some(host) = isolate_host(state) {
+        host.send(shojiwm_lib::runtime_api::HostMessage::Reload);
+    }
+}
+
 /// `COMPOSITOR.portal.onSourcePick`'s answer to pick `id`: `kind` is
 /// `"source"` (with `source`, an output name or window id), `"cancelled"` or
 /// `"unhandled"`.
@@ -2797,6 +2819,8 @@ extension!(
         op_shoji_wake_compositor,
         op_shoji_output_power,
         op_shoji_power,
+        op_shoji_quit,
+        op_shoji_reload,
         op_shoji_headless_output,
         op_shoji_clear_color,
         op_shoji_input_grab,

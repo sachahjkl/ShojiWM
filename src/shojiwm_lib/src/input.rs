@@ -36,11 +36,12 @@ use crate::{
         InputGrabEventSnapshot, InputGrabStateSnapshot, RuntimeInputGrabState,
         RuntimeInputGrabUpdate,
     },
+    runtime_key_binding::BuiltinShortcut,
     ssd::{
-        DecorationHitTestResult, GestureSwipeEventSnapshot, GestureSwipePhaseSnapshot,
-        LogicalPoint, PointerModifierStateSnapshot, PointerMoveEventSnapshot,
-        PointerMovePointSnapshot, ResizeEdges, RuntimeWindowAction, WindowAction,
-        WindowMoveSourceSnapshot, WindowResizeSourceSnapshot,
+        DecorationHitTestResult, DecorationInteractionKind, GestureSwipeEventSnapshot,
+        GestureSwipePhaseSnapshot, LogicalPoint, PointerModifierStateSnapshot,
+        PointerMoveEventSnapshot, PointerMovePointSnapshot, ResizeEdges, RuntimeWindowAction,
+        WindowAction, WindowMoveSourceSnapshot, WindowResizeSourceSnapshot,
     },
     state::{ShojiWM, TrackedDecorationInteractionTarget},
 };
@@ -193,7 +194,8 @@ impl ShojiWM {
     /// release bindings of every modifier it lets go of, whatever changed it:
     /// a key release, a virtual keyboard's `modifiers` request, or a keymap
     /// switch. Not while the session is locked or an input grab takes the
-    /// keyboard, like every other binding.
+    /// keyboard, nor while the focused client inhibits shortcuts unless the
+    /// binding is `inhibited`, like every other binding.
     pub(crate) fn set_keyboard_modifiers(
         &mut self,
         modifiers: smithay::input::keyboard::ModifiersState,
@@ -203,6 +205,7 @@ impl ShojiWM {
         if self.session_lock_active || self.runtime_input_grab.is_some() {
             return;
         }
+        let shortcuts_inhibited = self.keyboard_shortcuts_inhibited();
         for (class, was_down, is_down) in [
             (ModifierClass::Ctrl, previous.ctrl, modifiers.ctrl),
             (ModifierClass::Alt, previous.alt, modifiers.alt),
@@ -213,11 +216,26 @@ impl ShojiWM {
                 continue;
             }
             for binding in &self.runtime_key_bindings {
-                if binding.transparent && binding.shortcut.modifier_class() == Some(class) {
+                if binding.transparent
+                    && (binding.inhibited || !shortcuts_inhibited)
+                    && binding.shortcut.modifier_class() == Some(class)
+                {
                     self.pending_tap_binding_ids.push(binding.id.clone());
                 }
             }
         }
+    }
+
+    /// Whether the surface with keyboard focus holds an active
+    /// `zwp_keyboard_shortcuts_inhibitor_v1`: its keys then reach it instead
+    /// of firing the compositor's key bindings.
+    pub(crate) fn keyboard_shortcuts_inhibited(&self) -> bool {
+        use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+        self.seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface))
+            .is_some_and(|inhibitor| inhibitor.is_active())
     }
 
     /// Run the modifier bindings queued by key input or a modifier change.
@@ -496,8 +514,12 @@ impl ShojiWM {
                 .seat
                 .get_keyboard()
                 .is_some_and(|keyboard| keyboard.pressed_keys().contains(&keycode));
+            let inhibited = state.keyboard_shortcuts_inhibited();
             let allowed = state.runtime_key_bindings.iter().any(|binding| {
-                binding.id == id && binding.repeat && (binding.locked || !state.session_lock_active)
+                binding.id == id
+                    && binding.repeat
+                    && (binding.locked || !state.session_lock_active)
+                    && (binding.inhibited || !inhibited)
             });
             if !held || !allowed {
                 state.key_binding_repeat = None;
@@ -1185,8 +1207,9 @@ impl ShojiWM {
         }
     }
 
-    /// Pinches go to the config only (no client takes them). Like a swipe, one
-    /// that began under an input grab belongs to the grab to its end.
+    /// Pinches go to the config, then to the client under the pointer unless
+    /// the config consumes them. Like a swipe, one that began under an input
+    /// grab belongs to the grab to its end.
     fn dispatch_gesture_pinch(
         &mut self,
         phase: GestureSwipePhaseSnapshot,
@@ -1232,7 +1255,12 @@ impl ShojiWM {
         let now_ms = std::time::Duration::from(self.clock.now()).as_millis() as u64;
         if self.runtime_gesture_pinch_enabled {
             match self.config_runtime.gesture_pinch(&event, now_ms) {
-                Ok(invocation) => self.handle_runtime_pointer_move_invocation(invocation),
+                Ok(invocation) => {
+                    if invocation.consumed {
+                        self.consume_client_pinch(timestamp as u32);
+                    }
+                    self.handle_runtime_pointer_move_invocation(invocation);
+                }
                 Err(error) => {
                     tracing::warn!(?error, "runtime gesture pinch event failed");
                 }
@@ -1241,6 +1269,32 @@ impl ShojiWM {
         if self.runtime_gesture_pinch_async_enabled {
             self.config_runtime.gesture_pinch_async(event, now_ms);
         }
+    }
+
+    /// The pointer, while a pinch is in progress that clients take part in: no
+    /// input grab holds it and the config has not consumed it.
+    fn client_pinch_pointer(&self) -> Option<smithay::input::pointer::PointerHandle<Self>> {
+        let pinch = self.runtime_gesture_pinch.as_ref()?;
+        (!pinch.grabbed && !pinch.consumed).then(|| self.seat.get_pointer())?
+    }
+
+    /// Keep the rest of the pinch from clients. One that already saw it begin
+    /// is told it was cancelled.
+    fn consume_client_pinch(&mut self, time: u32) {
+        let Some(pointer) = self.client_pinch_pointer() else {
+            return;
+        };
+        if let Some(pinch) = self.runtime_gesture_pinch.as_mut() {
+            pinch.consumed = true;
+        }
+        pointer.gesture_pinch_end(
+            self,
+            &smithay::input::pointer::GesturePinchEndEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+                cancelled: true,
+            },
+        );
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -1328,7 +1382,13 @@ impl ShojiWM {
                         crate::runtime_key_binding::RuntimeKeyBindingPhase::Release
                     }
                 };
-                let runtime_key_bindings = self.runtime_key_bindings.clone();
+                let shortcuts_inhibited = self.keyboard_shortcuts_inhibited();
+                let runtime_key_bindings = self
+                    .runtime_key_bindings
+                    .iter()
+                    .filter(|binding| binding.inhibited || !shortcuts_inhibited)
+                    .cloned()
+                    .collect::<Vec<_>>();
 
                 let action = self
                     .seat
@@ -1388,17 +1448,16 @@ impl ShojiWM {
                                 let builtin = matches!(
                                     key_phase,
                                     crate::runtime_key_binding::RuntimeKeyBindingPhase::Press,
-                                ) && raw.is_some_and(|raw| {
-                                    let raw = raw.raw();
-                                    (modifiers.logo
-                                        && modifiers.shift
-                                        && !modifiers.ctrl
-                                        && !modifiers.alt
-                                        && (raw == keysyms::KEY_q || raw == keysyms::KEY_r))
-                                        || (modifiers.ctrl
-                                            && modifiers.alt
-                                            && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw))
-                                });
+                                ) && (data
+                                    .runtime_builtin_shortcuts
+                                    .find(modifiers, raw)
+                                    .is_some()
+                                    || (modifiers.ctrl
+                                        && modifiers.alt
+                                        && raw.is_some_and(|raw| {
+                                            (keysyms::KEY_F1..=keysyms::KEY_F12)
+                                                .contains(&raw.raw())
+                                        })));
                                 if !builtin {
                                     let released = matches!(
                                         key_phase,
@@ -1457,28 +1516,25 @@ impl ShojiWM {
                                 return data.key_binding_filter_result(binding);
                             }
 
+                            // An inhibiting client gets every key but the
+                            // bindings marked `inhibited` and VT switching,
+                            // the way out of a client that never lets go.
+                            if shortcuts_inhibited && vt_switch_target(modifiers, &handle).is_none()
+                            {
+                                return FilterResult::Forward;
+                            }
+
                             if matches!(
                                 key_phase,
                                 crate::runtime_key_binding::RuntimeKeyBindingPhase::Press,
-                            ) && modifiers.logo
-                                && modifiers.shift
-                                && !modifiers.ctrl
-                                && !modifiers.alt
-                                && let Some(raw) = handle.raw_latin_sym_or_raw_current_sym()
-                                && raw.raw() == keysyms::KEY_q
+                            ) && let Some(shortcut) = data
+                                .runtime_builtin_shortcuts
+                                .find(modifiers, handle.raw_latin_sym_or_raw_current_sym())
                             {
-                                FilterResult::Intercept(KeyboardAction::Quit)
-                            } else if matches!(
-                                key_phase,
-                                crate::runtime_key_binding::RuntimeKeyBindingPhase::Press,
-                            ) && modifiers.logo
-                                && modifiers.shift
-                                && !modifiers.ctrl
-                                && !modifiers.alt
-                                && let Some(raw) = handle.raw_latin_sym_or_raw_current_sym()
-                                && raw.raw() == keysyms::KEY_r
-                            {
-                                FilterResult::Intercept(KeyboardAction::ReloadConfig)
+                                FilterResult::Intercept(match shortcut {
+                                    BuiltinShortcut::Quit => KeyboardAction::Quit,
+                                    BuiltinShortcut::Reload => KeyboardAction::ReloadConfig,
+                                })
                             } else if matches!(
                                 key_phase,
                                 crate::runtime_key_binding::RuntimeKeyBindingPhase::Press,
@@ -2008,9 +2064,6 @@ impl ShojiWM {
                     if button == 272 {
                         self.press_decoration_active_target(pointer.current_location());
                     }
-                    if button == 274 {
-                        self.middle_click_decoration_target(pointer.current_location());
-                    }
 
                     if button == 272
                         && layer_under_pointer.is_none()
@@ -2186,6 +2239,19 @@ impl ShojiWM {
                             .surface
                             .as_ref()
                             .map(|(surface, _)| surface.clone());
+                        // `onMiddleClick` takes the press the way a button's `onClick`
+                        // would: no click, move or resize below it runs as well.
+                        let hit = (button == 274)
+                            .then(|| {
+                                self.middle_click_handler_at(&window, pointer.current_location())
+                            })
+                            .flatten()
+                            .map(|handler| {
+                                DecorationHitTestResult::Action(WindowAction::RuntimeHandler(
+                                    handler,
+                                ))
+                            })
+                            .unwrap_or(hit);
                         self.focus_window_at_surface(&window, focus_surface.as_ref(), serial);
 
                         match hit {
@@ -2765,6 +2831,7 @@ impl ShojiWM {
                     fingers: event.fingers(),
                     scale: 1.0,
                     grabbed: self.runtime_input_grab.is_some(),
+                    consumed: false,
                 });
                 self.dispatch_gesture_pinch(
                     GestureSwipePhaseSnapshot::Begin,
@@ -2773,6 +2840,16 @@ impl ShojiWM {
                     0.0,
                     0.0,
                 );
+                if let Some(pointer) = self.client_pinch_pointer() {
+                    pointer.gesture_pinch_begin(
+                        self,
+                        &smithay::input::pointer::GesturePinchBeginEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time_msec(),
+                            fingers: event.fingers(),
+                        },
+                    );
+                }
             }
             InputEvent::GesturePinchUpdate { event, .. } => {
                 if let Some(pinch) = self.runtime_gesture_pinch.as_mut() {
@@ -2785,6 +2862,17 @@ impl ShojiWM {
                     event.delta_x(),
                     event.delta_y(),
                 );
+                if let Some(pointer) = self.client_pinch_pointer() {
+                    pointer.gesture_pinch_update(
+                        self,
+                        &smithay::input::pointer::GesturePinchUpdateEvent {
+                            time: event.time_msec(),
+                            delta: event.delta(),
+                            scale: event.scale(),
+                            rotation: event.rotation(),
+                        },
+                    );
+                }
             }
             InputEvent::GesturePinchEnd { event, .. } => {
                 let phase = if event.cancelled() {
@@ -2793,6 +2881,16 @@ impl ShojiWM {
                     GestureSwipePhaseSnapshot::End
                 };
                 self.dispatch_gesture_pinch(phase, u64::from(event.time_msec()), 0.0, 0.0, 0.0);
+                if let Some(pointer) = self.client_pinch_pointer() {
+                    pointer.gesture_pinch_end(
+                        self,
+                        &smithay::input::pointer::GesturePinchEndEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time_msec(),
+                            cancelled: event.cancelled(),
+                        },
+                    );
+                }
                 self.runtime_gesture_pinch = None;
             }
             InputEvent::DeviceAdded { device }
@@ -3083,6 +3181,17 @@ impl ShojiWM {
             xdg_state_changed,
             invoked,
         );
+        // A client's own request gets its configure before the client's next `wl_display.sync`
+        // is answered, rather than at the next frame's refresh. SDL3 treats the fullscreen
+        // change as settled at that sync: Moonlight checks the fullscreen flag right after and
+        // only inhibits the compositor's shortcuts if it is set.
+        if source == crate::ssd::WindowStateRequestSourceSnapshot::ClientCsd
+            && self
+                .pending_xdg_state_configure_window_ids
+                .contains(&snapshot.id)
+        {
+            let _ = self.refresh_window_decorations();
+        }
         tracing::info!(
             window_id = %snapshot.id,
             invoked,
@@ -3311,7 +3420,7 @@ impl ShojiWM {
             .cloned()
     }
 
-    fn window_for_pointer_surface(
+    pub(crate) fn window_for_pointer_surface(
         &self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     ) -> Option<smithay::desktop::Window> {
@@ -3636,13 +3745,14 @@ impl ShojiWM {
     fn tracked_decoration_interaction_target_under(
         &self,
         pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+        kind: DecorationInteractionKind,
     ) -> Option<TrackedDecorationInteractionTarget> {
         let pointer_contents = self.pointer_contents_at(pos);
         if pointer_contents.layer.is_some() {
             return None;
         }
 
-        let (window, target) = self.decoration_interaction_target_under(pos)?;
+        let (window, target) = self.decoration_interaction_target_under(pos, kind)?;
         self.pointer_allows_window_interaction(
             pointer_contents
                 .surface
@@ -3658,7 +3768,7 @@ impl ShojiWM {
     }
 
     /// The hovered decoration nodes at `pos`: the innermost node with
-    /// handlers, or the whole chain inside an interactive `<Popup>`.
+    /// `onHoverChange`, or the whole chain inside an interactive `<Popup>`.
     fn tracked_decoration_hover_targets_under(
         &self,
         pos: smithay::utils::Point<f64, smithay::utils::Logical>,
@@ -3667,7 +3777,9 @@ impl ShojiWM {
         if pointer_contents.layer.is_some() {
             return Vec::new();
         }
-        let Some((window, targets)) = self.decoration_interaction_targets_under(pos) else {
+        let Some((window, targets)) =
+            self.decoration_interaction_targets_under(pos, DecorationInteractionKind::Hover)
+        else {
             return Vec::new();
         };
         if !self.pointer_allows_window_interaction(
@@ -3682,7 +3794,6 @@ impl ShojiWM {
         let window_id = self.snapshot_window(&window).id;
         targets
             .into_iter()
-            .filter(|target| target.handlers.hover_change.is_some())
             .map(|target| TrackedDecorationInteractionTarget {
                 window: window.clone(),
                 window_id: window_id.clone(),
@@ -3731,8 +3842,7 @@ impl ShojiWM {
         pos: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
         let next = self
-            .tracked_decoration_interaction_target_under(pos)
-            .filter(|target| target.target.handlers.active_change.is_some());
+            .tracked_decoration_interaction_target_under(pos, DecorationInteractionKind::Active);
         if self
             .decoration_active_target
             .as_ref()
@@ -3756,17 +3866,17 @@ impl ShojiWM {
         }
     }
 
-    /// A press of the middle button on a decoration node with `onMiddleClick`.
-    fn middle_click_decoration_target(
-        &mut self,
+    /// The `onMiddleClick` handler of `window`'s decoration at `pos`.
+    fn middle_click_handler_at(
+        &self,
+        window: &Window,
         pos: smithay::utils::Point<f64, smithay::utils::Logical>,
-    ) {
-        let Some(target) = self.tracked_decoration_interaction_target_under(pos) else {
-            return;
-        };
-        if let Some(handler) = target.target.handlers.middle_click.clone() {
-            self.invoke_decoration_runtime_handler(&target.window, &target.window_id, &handler);
-        }
+    ) -> Option<String> {
+        let (target_window, target) =
+            self.decoration_interaction_target_under(pos, DecorationInteractionKind::MiddleClick)?;
+        (target_window == *window)
+            .then_some(target.handlers.middle_click)
+            .flatten()
     }
 
     fn release_decoration_active_target(&mut self) {
@@ -4106,20 +4216,6 @@ impl ShojiWM {
         &mut self,
         location: smithay::utils::Point<f64, smithay::utils::Logical>,
     ) {
-        let keyboard_focus = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus());
-        self.activate_pointer_constraint_with_keyboard_focus(location, keyboard_focus.as_ref());
-    }
-
-    /// `keyboard_focus` is passed in because the keyboard is locked while
-    /// smithay reports a focus change.
-    fn activate_pointer_constraint_with_keyboard_focus(
-        &mut self,
-        location: smithay::utils::Point<f64, smithay::utils::Logical>,
-        keyboard_focus: Option<&WlSurface>,
-    ) {
         if self.app_lock_ignored {
             return;
         }
@@ -4129,8 +4225,12 @@ impl ShojiWM {
         let Some((surface, surface_origin)) = self.surface_under(location) else {
             return;
         };
+        let keyboard_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
         if pointer.current_focus().as_ref() != Some(&surface)
-            || !surface_has_keyboard_focus(&surface, keyboard_focus)
+            || !surface_has_keyboard_focus(&surface, keyboard_focus.as_ref())
         {
             return;
         }
@@ -4149,24 +4249,39 @@ impl ShojiWM {
         });
     }
 
+    /// [`Self::sync_pointer_constraint_with_keyboard_focus`] once the current
+    /// dispatch is done. Smithay reports a focus change with the keyboard
+    /// locked, and when a popup grab ends on a motion or a click it does so
+    /// from inside the pointer's grab, with the pointer locked too: asking
+    /// either of them anything from `focus_changed` hangs the compositor.
+    pub(crate) fn queue_pointer_constraint_sync(&mut self) {
+        if self.pointer_constraint_sync_queued {
+            return;
+        }
+        self.pointer_constraint_sync_queued = true;
+        self.loop_handle.insert_idle(|state| {
+            state.pointer_constraint_sync_queued = false;
+            state.sync_pointer_constraint_with_keyboard_focus();
+        });
+    }
+
     /// A client's lock or confinement holds only while its surface has the
-    /// keyboard, as in sway and Hyprland: the keyboard moving to `focused`
-    /// releases the one under the pointer, or takes a persistent one back.
-    pub(crate) fn sync_pointer_constraint_with_keyboard_focus(
-        &mut self,
-        focused: Option<&WlSurface>,
-    ) {
+    /// keyboard, as in sway and Hyprland: the keyboard moving away releases
+    /// the one under the pointer, and coming back takes a persistent one back.
+    /// Not from `focus_changed`: see [`Self::queue_pointer_constraint_sync`].
+    fn sync_pointer_constraint_with_keyboard_focus(&mut self) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
         let Some((surface, _)) = self.pointer_contents.surface.clone() else {
             return;
         };
-        if surface_has_keyboard_focus(&surface, focused) {
-            self.activate_pointer_constraint_with_keyboard_focus(
-                pointer.current_location(),
-                focused,
-            );
+        let keyboard_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        if surface_has_keyboard_focus(&surface, keyboard_focus.as_ref()) {
+            self.activate_pointer_constraint_at(pointer.current_location());
             return;
         }
         with_pointer_constraint(&surface, &pointer, |constraint| {

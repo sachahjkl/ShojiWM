@@ -349,6 +349,9 @@ struct RuntimeEvaluateResponse {
     process_config: Option<RuntimeProcessConfigUpdate>,
     #[serde(rename = "processActions")]
     process_actions: Option<Vec<RuntimeProcessAction>>,
+    /// The request failed only because the runtime has no such window; the runtime is fine.
+    #[serde(rename = "unknownWindow", default)]
+    unknown_window: bool,
     error: Option<String>,
 }
 
@@ -476,6 +479,7 @@ fn runtime_evaluate_response_from_native(
         event_config: None,
         process_config: None,
         process_actions: None,
+        unknown_window: false,
         error: None,
     }
 }
@@ -787,6 +791,7 @@ struct RuntimePointerMoveAsyncResponse {
     kind: String,
     ok: bool,
     invoked: Option<bool>,
+    consumed: Option<bool>,
     dirty: Option<bool>,
     #[serde(rename = "dirtyWindowIds")]
     dirty_window_ids: Option<Vec<String>>,
@@ -828,6 +833,7 @@ fn runtime_interaction_response_from_native(
         kind: response.kind.as_str().to_owned(),
         ok: true,
         invoked: Some(response.invoked),
+        consumed: Some(response.consumed),
         dirty: Some(response.dirty),
         dirty_window_ids: Some(response.dirty_window_ids),
         dirty_managed_window_ids: Some(response.dirty_managed_window_ids),
@@ -893,6 +899,7 @@ fn interaction_invocation_from_response(
     .publish(host);
     DecorationPointerMoveAsyncInvocation {
         invoked: response.invoked.unwrap_or(false),
+        consumed: response.consumed.unwrap_or(false),
         dirty: response.dirty.unwrap_or(false),
         dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
         dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
@@ -1981,6 +1988,7 @@ impl EmbeddedDecorationEvaluator {
         Ok(Some((
             DecorationPointerMoveAsyncInvocation {
                 invoked: response.invoked.unwrap_or(false),
+                consumed: false,
                 dirty: response.dirty.unwrap_or(false),
                 dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
                 dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
@@ -2080,6 +2088,7 @@ impl EmbeddedDecorationEvaluator {
         Ok(Some((
             DecorationGestureSwipeAsyncInvocation {
                 invoked: response.invoked.unwrap_or(false),
+                consumed: false,
                 dirty: response.dirty.unwrap_or(false),
                 dirty_window_ids: response.dirty_window_ids.unwrap_or_default(),
                 dirty_managed_window_ids: response.dirty_managed_window_ids.unwrap_or_default(),
@@ -3030,7 +3039,10 @@ impl DecorationEvaluator for EmbeddedDecorationEvaluator {
             )));
         }
         if !response.ok {
-            *runtime_guard = None;
+            // Starting over would drop the state of every other window too.
+            if !response.unknown_window {
+                *runtime_guard = None;
+            }
             return Err(DecorationEvaluationError::RuntimeProtocol(
                 response
                     .error
@@ -4873,6 +4885,12 @@ COMPOSITOR.event.onGestureSwipe(() => {});
 COMPOSITOR.event.onGestureSwipeAsync(() => {});
 COMPOSITOR.event.onGesturePinch((event) => {
   if (event.scale !== 1.5) throw new Error("scale");
+  if (event.fingers === 4) event.consume();
+  // A config update takes the JSON reply path.
+  if (event.fingers === 5) {
+    COMPOSITOR.key.bind("late", "Super+L", () => {});
+    event.consume();
+  }
 });
 COMPOSITOR.event.onWindowMove(() => {});
 COMPOSITOR.event.onWindowResize(() => {});
@@ -4938,12 +4956,19 @@ COMPOSITOR.event.onWindowResize(() => {});
             output_name: None,
             timestamp: 2,
         };
-        assert!(
-            evaluator
-                .gesture_pinch(&pinch, 2)
-                .expect("native pinch event should complete")
-                .invoked
-        );
+        for (fingers, consumed) in [(2, false), (4, true), (2, false), (5, true)] {
+            let invocation = evaluator
+                .gesture_pinch(
+                    &shojiwm_lib::ssd::GesturePinchEventSnapshot {
+                        fingers,
+                        ..pinch.clone()
+                    },
+                    2,
+                )
+                .expect("native pinch event should complete");
+            assert!(invocation.invoked);
+            assert_eq!(invocation.consumed, consumed, "{fingers} fingers");
+        }
 
         let gesture = GestureSwipeEventSnapshot {
             phase: GestureSwipePhaseSnapshot::Update,
@@ -5351,6 +5376,176 @@ COMPOSITOR.rendering.surfacePolicy = () => ({ opaqueRegion: "ignore" });
         assert!(
             chrome_z > editor_z,
             "second (maximized) window should stack above: editor={editor_z} chrome={chrome_z}"
+        );
+    }
+
+    /// The real config on one 1920x1080 output, with one focused floating
+    /// 800x600 window "0xa".
+    fn floating_drag_evaluator() -> EmbeddedDecorationEvaluator {
+        let evaluator = real_config_evaluator();
+        let mut display_state = std::collections::BTreeMap::new();
+        display_state.insert("TEST-1".to_string(), test_output_snapshot("TEST-1"));
+        evaluator.set_display_state(display_state);
+        evaluator
+            .lifecycle_enable("initial", None)
+            .expect("initial lifecycle should succeed");
+        let window = make_named_window("0xa", "org.gnome.TextEditor", false, false);
+        evaluator
+            .evaluate_window_preview(&window, 0)
+            .expect("preview should evaluate");
+        let focused = make_named_window("0xa", "org.gnome.TextEditor", true, false);
+        evaluator
+            .evaluate_window(&focused, 100)
+            .expect("evaluation should succeed");
+        evaluator
+    }
+
+    /// A client-side move of "0xa" that started with the pointer at (600, 210)
+    /// over the window at (200, 200), now with the pointer at `pointer`.
+    fn floating_drag(
+        evaluator: &EmbeddedDecorationEvaluator,
+        phase: shojiwm_lib::ssd::window_model::WindowMovePhaseSnapshot,
+        pointer: (f64, f64),
+        timestamp: u64,
+    ) {
+        use shojiwm_lib::ssd::window_model::{
+            PointerModifierStateSnapshot, WindowMoveSourceSnapshot, WindowResizePointSnapshot,
+        };
+        let (start_x, start_y) = (600.0, 210.0);
+        let (dx, dy) = (pointer.0 - start_x, pointer.1 - start_y);
+        let rect = |x: f64, y: f64| WindowPositionSnapshot {
+            x,
+            y,
+            width: 800.0,
+            height: 600.0,
+        };
+        let event = WindowMoveEventSnapshot {
+            source: WindowMoveSourceSnapshot::ClientCsd,
+            phase,
+            start_pointer: WindowResizePointSnapshot {
+                x: start_x,
+                y: start_y,
+            },
+            current_pointer: WindowResizePointSnapshot {
+                x: pointer.0,
+                y: pointer.1,
+            },
+            delta: WindowResizePointSnapshot { x: dx, y: dy },
+            start_rect: rect(200.0, 200.0),
+            current_rect: rect(200.0 + dx, 200.0 + dy),
+            output_name: Some("TEST-1".into()),
+            modifiers: PointerModifierStateSnapshot {
+                logo: false,
+                alt: false,
+                ctrl: false,
+                shift: false,
+            },
+            timestamp,
+        };
+        let invocation = evaluator
+            .window_move("0xa", &event, timestamp)
+            .expect("window move should evaluate");
+        assert!(invocation.invoked, "the config should handle window moves");
+    }
+
+    /// Runs the config's polls up to `until_ms`, a frame at a time.
+    fn run_frames(evaluator: &EmbeddedDecorationEvaluator, from_ms: u64, until_ms: u64) {
+        let outputs = vec!["TEST-1".to_string()];
+        for now in (from_ms..=until_ms).step_by(16) {
+            evaluator
+                .scheduler_tick(now as f64, Some("TEST-1"), &outputs)
+                .expect("scheduler tick should succeed");
+        }
+    }
+
+    /// Whether the last composition published for TEST-1 draws a solid fill;
+    /// `None` when none was published since the last call.
+    fn published_composition_has_solid(evaluator: &EmbeddedDecorationEvaluator) -> Option<bool> {
+        use shojiwm_lib::backend::composition::CompositionNode;
+        evaluator.forward_published_state();
+        published(evaluator, |message| match message {
+            HostMessage::OutputCompositions(compositions) => {
+                compositions.get("TEST-1").map(|plan| {
+                    plan.nodes
+                        .iter()
+                        .any(|node| matches!(node, CompositionNode::Solid { .. }))
+                })
+            }
+            _ => None,
+        })
+    }
+
+    fn managed_rect(evaluator: &EmbeddedDecorationEvaluator, now_ms: u64) -> (f64, f64, f64, f64) {
+        let rect = evaluator
+            .evaluate_cached_window("0xa", None, now_ms, false)
+            .expect("evaluation should succeed")
+            .managed_window
+            .rect
+            .expect("the window should have a managed rect");
+        (rect.x, rect.y, rect.width, rect.height)
+    }
+
+    #[test]
+    fn edge_drag_draws_snap_preview_until_dropped() {
+        use shojiwm_lib::ssd::window_model::WindowMovePhaseSnapshot as Phase;
+        let evaluator = floating_drag_evaluator();
+        floating_drag(&evaluator, Phase::Start, (600.0, 210.0), 1_000);
+        floating_drag(&evaluator, Phase::Update, (900.0, 400.0), 1_016);
+        run_frames(&evaluator, 1_016, 1_100);
+        assert_ne!(
+            published_composition_has_solid(&evaluator),
+            Some(true),
+            "no preview away from the edges"
+        );
+
+        // Left edge, halfway down: the left half.
+        floating_drag(&evaluator, Phase::Update, (1.0, 540.0), 1_116);
+        run_frames(&evaluator, 1_116, 1_400);
+        assert_eq!(
+            published_composition_has_solid(&evaluator),
+            Some(true),
+            "the left-half zone should be previewed in the composition"
+        );
+
+        floating_drag(&evaluator, Phase::End, (1.0, 540.0), 1_416);
+        run_frames(&evaluator, 1_416, 2_400);
+        assert_eq!(
+            published_composition_has_solid(&evaluator),
+            Some(false),
+            "the preview should be gone after the drop"
+        );
+        let (x, _, width, _) = managed_rect(&evaluator, 2_500);
+        assert!(
+            x < 100.0 && (900.0..1_000.0).contains(&width),
+            "the window should take the left half, got x={x} width={width}"
+        );
+    }
+
+    #[test]
+    fn window_dropped_below_the_screen_keeps_its_title_bar_reachable() {
+        use shojiwm_lib::ssd::window_model::WindowMovePhaseSnapshot as Phase;
+        let evaluator = floating_drag_evaluator();
+        floating_drag(&evaluator, Phase::Start, (600.0, 210.0), 1_000);
+        // Down to the bottom edge, away from the corners: the top of the
+        // window ends 10px above the bottom of the screen.
+        floating_drag(&evaluator, Phase::Update, (900.0, 1_079.0), 1_016);
+        floating_drag(&evaluator, Phase::End, (900.0, 1_079.0), 1_032);
+        run_frames(&evaluator, 1_032, 2_000);
+        let (x, y, _, _) = managed_rect(&evaluator, 2_100);
+        assert_eq!(x, 500.0, "only moved up, got x={x}");
+        assert!(
+            y <= 1_080.0 - 36.0,
+            "the whole title bar should be back on the screen, got y={y}"
+        );
+
+        // A drop with the title bar on the screen stays where it is.
+        floating_drag(&evaluator, Phase::Start, (600.0, 210.0), 3_000);
+        floating_drag(&evaluator, Phase::Update, (900.0, 700.0), 3_016);
+        floating_drag(&evaluator, Phase::End, (900.0, 700.0), 3_032);
+        run_frames(&evaluator, 3_032, 4_000);
+        assert_eq!(
+            managed_rect(&evaluator, 4_100),
+            (500.0, 690.0, 800.0, 600.0)
         );
     }
 
@@ -5816,12 +6011,9 @@ COMPOSITOR.window.composition = () => <ClientWindow />;
         // First press: the tile overflows right, so the key pans it into view
         // and focus must stay on the same window.
         let first = evaluator
-            .invoke_key_binding("tile-focus-right-quick", now)
+            .invoke_key_binding("tile-focus-right", now)
             .expect("first focus-right should evaluate");
-        assert!(
-            first.invoked,
-            "tile-focus-right-quick should be a known binding"
-        );
+        assert!(first.invoked, "tile-focus-right should be a known binding");
         assert!(
             !has_action(
                 &first.actions,
@@ -5844,7 +6036,7 @@ COMPOSITOR.window.composition = () => <ClientWindow />;
         // Second press: the tile's right edge is now flush with the viewport,
         // so focus advances to the neighbor.
         let second = evaluator
-            .invoke_key_binding("tile-focus-right-quick", now + 100)
+            .invoke_key_binding("tile-focus-right", now + 100)
             .expect("second focus-right should evaluate");
         assert!(
             has_action(
@@ -5898,8 +6090,9 @@ COMPOSITOR.window.composition = () => <ClientWindow />;
         // Focus sits on 0xc, centered by the maximized scrollToWindow branch.
         // Each left press must advance immediately: 0xc → 0xb → 0xa.
         let first = evaluator
-            .invoke_key_binding("tile-focus-left-quick", now)
+            .invoke_key_binding("tile-focus-left", now)
             .expect("first focus-left should evaluate");
+        assert!(first.invoked, "tile-focus-left should be a known binding");
         assert!(
             has_action(
                 &first.actions,
@@ -5911,7 +6104,7 @@ COMPOSITOR.window.composition = () => <ClientWindow />;
         );
 
         let second = evaluator
-            .invoke_key_binding("tile-focus-left-quick", now + 100)
+            .invoke_key_binding("tile-focus-left", now + 100)
             .expect("second focus-left should evaluate");
         assert!(
             has_action(
@@ -8434,6 +8627,65 @@ COMPOSITOR.window.composition = () => (
         let _ = std::fs::remove_dir_all(&test_dir);
     }
 
+    /// Issue #188: a closing window is evaluated without a snapshot, also on the frame that carries
+    /// new display or input state, and a window the runtime does not know costs only that request.
+    #[test]
+    fn cached_evaluation_without_a_snapshot_keeps_the_runtime() {
+        let repository_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repository root should exist");
+        let test_dir = std::env::temp_dir().join(format!(
+            "shojiwm-closing-without-snapshot-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&test_dir).expect("test directory should be created");
+        let config_path = test_dir.join("config.tsx");
+        std::fs::write(
+            &config_path,
+            r#"
+import { Box, ClientWindow, COMPOSITOR } from "shoji_wm";
+COMPOSITOR.window.composition = () => <Box><ClientWindow /></Box>;
+"#,
+        )
+        .expect("test config should be written");
+        let evaluator = EmbeddedDecorationEvaluator::for_paths(
+            repository_root.join("tools/decoration-runtime.ts"),
+            &config_path,
+        )
+        .with_working_dir(&repository_root);
+        let window = make_window(false);
+        evaluator
+            .evaluate_window(&window, 0)
+            .expect("initial composition should evaluate");
+        assert!(
+            evaluator
+                .start_close(&window.id, 10)
+                .expect("the close should start")
+                .invoked
+        );
+
+        // New display or input state travels with the next request.
+        evaluator
+            .runtime_state_generation
+            .fetch_add(1, Ordering::Release);
+        evaluator
+            .evaluate_cached_window(&window.id, None, 16, true)
+            .expect("a closing window should evaluate with new state");
+
+        let error = evaluator
+            .evaluate_cached_window("0xdead", None, 32, false)
+            .err()
+            .expect("an unknown window has nothing to evaluate");
+        assert!(error.to_string().contains("missing cache entry"), "{error}");
+        evaluator
+            .evaluate_cached_window(&window.id, None, 48, true)
+            .expect("the runtime should still know the other window");
+
+        drop(evaluator);
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
     /// The default config's delayed tooltip: a poll started from a hover
     /// opens the popup only once the pointer has rested long enough.
     #[test]
@@ -9287,6 +9539,7 @@ COMPOSITOR.window.composition = () => <Box />;
             hdr_supported: false,
             hdr_capabilities: None,
             hdr: None,
+            vrr_supported: false,
             hdmi: None,
             position: OutputPositionSnapshot { x: 0, y: 0 },
             scale: 1.0,

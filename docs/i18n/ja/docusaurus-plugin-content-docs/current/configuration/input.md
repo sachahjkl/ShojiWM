@@ -67,8 +67,7 @@ input.global = {
 
 `numLock` は、コンポジターがこの設定を含む config を最初に適用したときに、セッションごとに
 1回だけ Num Lock の状態を設定します。その後の config の再読み込みやキーボードの追加では
-変更しないため、キーで切り替えた状態はそのまま残ります。キーマップの変更（再読み込みや
-別の `layout`）でも現在の状態は保たれます。
+変更しないため、キーで切り替えた状態はそのまま残ります。
 
 - `"on"`／`"off"`: Num Lock をオン／オフで開始します。
 - `"restore"`: 前回のセッション終了時の状態で開始します。コンポジターは変更のたびに
@@ -76,9 +75,14 @@ input.global = {
   `~/.local/state/shoji_wm/num-lock`）に保存します。ファイルがまだ無い場合、Num Lock は
   そのままです。
 
-`numLock` を指定しない場合、コンポジターは Num Lock に触れません。読み取るのは
+`numLock` を指定しない場合、セッションは Num Lock がオフの状態で始まります。読み取るのは
 `input.global.keyboard.numLock` だけです。すべてのキーボードが1つの Num Lock の状態を
 共有するため、デバイスごとの値は効果がありません。
+
+Caps Lock と Num Lock は、`numLock` の有無にかかわらず、キーマップが変わってもそのまま
+残ります。別の `layout` での config の再読み込み、独自の `layout` を持つキーボードでの入力、
+仮想キーボード（`wtype`）が独自のキーマップで入力した後にセッションのキーマップへ戻るとき、
+のいずれでも同じです。
 
 ```ts
 input.global = {
@@ -145,8 +149,9 @@ Rust ではこの通知に、キーボードの宛先であるウィンドウ（
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
-| `pointerAccel` | `number` | 加速の速さ、`-1.0`〜`1.0` |
-| `accelProfile` | `"adaptive" \| "flat"` | 加速カーブ（`"flat"` は等倍・加速なし） |
+| `pointerAccel` | `number` | 加速の速さ、`-1.0`〜`1.0`（`"custom"` では無視） |
+| `accelProfile` | `"adaptive" \| "flat" \| "custom"` | 加速カーブ（`"flat"` は等倍・加速なし、`"custom"` は `customAccel` のカーブ） |
+| `customAccel` | `InputCustomAccel` | カスタムプロファイルのカーブ（下記） |
 | `naturalScroll` | `boolean` | スクロール方向を反転 |
 | `leftHanded` | `boolean` | 左右ボタンを入れ替え |
 | `middleEmulation` | `boolean` | 左＋右で中クリックをエミュレート |
@@ -154,6 +159,41 @@ Rust ではこの通知に、キーボードの宛先であるウィンドウ（
 ```ts
 input.global = {pointer: {accelProfile: 'flat', pointerAccel: 0.0}};
 ```
+
+### カスタム加速カーブ
+
+`accelProfile: "custom"` は libinput のカスタムプロファイルです。カーブを点列で指定すると、
+ShojiWM はそれをそのまま libinput に渡します。`customAccel` には動きの種類ごとにカーブを
+指定でき、どれも省略できます。
+
+| フィールド | 動き |
+| --- | --- |
+| `motion` | ポインターの移動 |
+| `scroll` | スクロール（ホイール、タッチパッド） |
+| `fallback` | 自分のカーブがないすべての動き |
+
+カーブは `{step, points}` です。`points[i]` はデバイス速度 `i * step`（デバイス単位/ミリ秒）
+でのポインター速度で、点の間は libinput が補間します。点は 2〜64 個で各値は 0〜10000、
+`step` は 0 より大きく 10000 以下です。この範囲外のカーブや `NaN` を含むカーブは、ログに警告を
+出して使われません。有効なカーブが1つもなければ、デバイスの加速は元のままです。値をマウスの
+DPI に合わせるのは利用者側の役目です。
+
+```ts
+input.global = {
+  pointer: {
+    accelProfile: 'custom',
+    customAccel: {
+      // ゆっくりならほぼ等倍、速いと 2 倍強。
+      motion: {step: 0.5, points: [0, 0.5, 1.1, 1.9, 2.9, 4.1, 5.5, 7.5]},
+    },
+  },
+};
+```
+
+デバイスごとの `customAccel` は global のものを丸ごと置き換えます。libinput 1.23 以上が
+必要です。カーブを編集できるシェルは、IPC ソケット（`shoji_wm/ipc` の `createIpcServer()`。
+[プロセスと環境変数](./processes-and-env.md)を参照）で config に送り、config がそれをここに
+設定します。
 
 ## タッチパッド設定
 
@@ -169,7 +209,7 @@ input.global = {pointer: {accelProfile: 'flat', pointerAccel: 0.0}};
 | `scrollFactor` | `number` | スクロール速度の倍率 |
 | `disableWhileTyping` | `boolean` | タイプ中はパッドを無視 |
 
-…に加えて、すべてのポインターフィールド（`pointerAccel`・`accelProfile`・
+…に加えて、すべてのポインターフィールド（`pointerAccel`・`accelProfile`・`customAccel`・
 `naturalScroll`・`leftHanded`・`middleEmulation`）も使えます。
 
 ```ts

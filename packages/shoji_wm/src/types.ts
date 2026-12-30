@@ -695,7 +695,14 @@ export interface ComponentProps {
   onHoverChange?: InteractionChangeHandler;
   /** Called with `true` when pressed, `false` when released. / 押下で `true`、離したとき `false` で呼ばれます。 */
   onActiveChange?: InteractionChangeHandler;
-  /** Called when the middle button is pressed on the node (a tab closes, as in a browser). / 中ボタンが押されたとき呼ばれます。 */
+  /**
+   * Called when the middle button is pressed on the node (a tab closes, as in a
+   * browser). It takes the press: no `onClick` runs and the window does not
+   * start to move. Middle clicks on the app itself stay with the app.
+   * 中ボタンが押されたとき呼ばれます（ブラウザのようにタブを閉じるなど）。その押下は
+   * ここで使われ、`onClick` やウィンドウの移動は始まりません。アプリ上の中クリックは
+   * アプリに届きます。
+   */
   onMiddleClick?: () => void;
   /** Called when the right button is pressed on the node. / 右ボタンが押されたとき呼ばれます。 */
   onRightClick?: () => void;
@@ -995,6 +1002,31 @@ export interface EffectOptimizeOptions {
    * - `false`: 使いません。
    */
   lowResolutionInput?: boolean | "auto";
+  /**
+   * Whether a change in the layer itself, such as a clock in a bar, redraws only that part of an
+   * effect that samples it with `layerSource()`. A change behind the effect always redraws all of
+   * it.
+   *
+   * - `"auto"` (default): used when every shader that depends on the layer only reads it, and
+   *   `tex`, as `texture2D(name, effect.texture_uv)`. The rest then stays the same.
+   * - `true`: used for any pipeline, with `damagePadding` of `invalidate` redrawn around the
+   *   change. Set that to the farthest a shader reads from its own pixel, or parts of the old
+   *   picture stay behind.
+   * - `false`: never used.
+   *
+   * バーの時計など、レイヤー自身の一部が変わったときに、`layerSource()` でそのレイヤーを読む
+   * エフェクトの、変わった部分だけを描き直してよいかどうかです。エフェクトの背後が変わった
+   * ときは、常に全体を描き直します。
+   *
+   * - `"auto"`（デフォルト）: レイヤーに依存するシェーダーが、レイヤーと `tex` を
+   *   `texture2D(名前, effect.texture_uv)` の形だけで読む場合に使います。この場合、残りの部分は
+   *   変わりません。
+   * - `true`: どのパイプラインでも使い、変わった部分の周囲も `invalidate` の `damagePadding` だけ
+   *   描き直します。シェーダーが自分のピクセルから最も離れて読む距離を `damagePadding` に
+   *   指定してください。足りないと、古い絵の一部が残ることがあります。
+   * - `false`: 使いません。
+   */
+  partialRedraw?: boolean | "auto";
 }
 
 export interface CompiledEffectHandle {
@@ -1770,6 +1802,13 @@ export interface OutputStateSnapshot {
    */
   hdr?: HdrStateInfo;
   /**
+   * The monitor takes a variable refresh rate (its connector reports
+   * `vrr_capable`), which `vrr: true` turns on.
+   * モニターが可変リフレッシュレートに対応しているか（コネクターが `vrr_capable`
+   * を示すか）。`vrr: true` で有効になります。
+   */
+  vrrSupported?: boolean;
+  /**
    * Link capability for HDMI connectors. Absent for non-HDMI outputs and for
    * sinks publishing no vendor block.
    *
@@ -1790,6 +1829,7 @@ export interface OutputInfo extends OutputStateSnapshot {
   transform: OutputTransform;
   subpixel: OutputSubpixel;
   detectedSubpixel: OutputSubpixel;
+  vrrSupported: boolean;
 }
 
 export interface OutputConfigureContext {
@@ -2524,6 +2564,37 @@ export interface KeyBindingOptions {
    * ほかのバインドと同じく、修飾キーがショートカットと完全に一致するときだけ発火します。
    */
   nonConsuming?: boolean;
+  /**
+   * Keys and modifier taps only: also fire while the focused client inhibits
+   * the compositor's shortcuts (`zwp_keyboard_shortcuts_inhibitor_v1`), as a
+   * remote desktop, a VM or a game streaming client does to capture the
+   * keyboard. Without it, such a client gets the keys instead. Mouse bindings
+   * are never inhibited, so the option is rejected on them.
+   * キーと修飾キーのタップ専用: フォーカス中のクライアントがコンポジターの
+   * ショートカットを抑止している間（`zwp_keyboard_shortcuts_inhibitor_v1`。
+   * リモートデスクトップ、仮想マシン、ゲームストリーミングのクライアントが
+   * キーボードを捕まえるときに使います）も発火します。付けないバインドのキーは
+   * そのクライアントに届きます。マウスのバインドは抑止されないので、マウスには
+   * 使えません。
+   */
+  inhibited?: boolean;
+}
+
+/** See {@link KeyBindingController.builtin}. */
+export interface BuiltinShortcuts {
+  /**
+   * `Super+Shift+Q`: quit ShojiWM, as {@link CompositorDefinition.quit} does.
+   * `Super+Shift+Q`: ShojiWM を終了します。
+   */
+  quit: boolean;
+  /**
+   * `Super+Shift+R`: load the config again, as
+   * {@link CompositorDefinition.reload} does. With this off, `shoji_wm --reload`
+   * is the way to apply a fix after a reload failed.
+   * `Super+Shift+R`: 設定を再読み込みします。無効にした場合、再読み込みに失敗した
+   * あとの修正は `shoji_wm --reload` で反映してください。
+   */
+  reload: boolean;
 }
 
 /**
@@ -2561,6 +2632,24 @@ export interface KeyBindingOptions {
  * ```
  */
 export interface KeyBindingController {
+  /**
+   * The shortcuts built into the compositor. They are on unless set to
+   * `false`, and always on when no config could be loaded. One that is off is
+   * a key like any other: it reaches your bindings and the focused window.
+   * Assigning an object turns on whatever it leaves out.
+   * コンポジター本体に組み込まれたショートカットです。`false` にしない限り有効で、
+   * 設定を読み込めなかったときは必ず有効です。無効にしたキーは普通のキーになり、
+   * 自分のバインドやフォーカス中のウィンドウに届きます。オブジェクトを代入すると、
+   * 書かなかった項目は有効になります。
+   *
+   * @example Quit with another key / 別のキーで終了する
+   * ```ts
+   * COMPOSITOR.key.builtin = { quit: false, reload: true };
+   * COMPOSITOR.key.bind("quit", "Super+Ctrl+Q", () => COMPOSITOR.quit());
+   * ```
+   */
+  get builtin(): BuiltinShortcuts;
+  set builtin(value: Partial<BuiltinShortcuts>);
   /**
    * Register a keyboard, side-button or mouse-wheel shortcut. `id` must be unique;
    * registering the same id twice replaces the previous binding.
@@ -2764,7 +2853,43 @@ export interface InputDeviceInfo {
   kind: InputDeviceKindFlags;
 }
 
-export type InputAccelProfile = "adaptive" | "flat";
+/**
+ * `"custom"` uses the curves of `customAccel` (libinput's custom profile).
+ * `"custom"` は `customAccel` のカーブを使います（libinput のカスタムプロファイル）。
+ */
+export type InputAccelProfile = "adaptive" | "flat" | "custom";
+
+/**
+ * A custom acceleration function: the pointer speed `points[i]` at the device
+ * speed `i * step` (device units per millisecond), with libinput interpolating
+ * between them. 2 to 64 points, each from 0 to 10000; `step` above 0 and at
+ * most 10000. A curve outside these limits (or with `NaN`) is skipped with a
+ * warning in the log. Fitting the values to the device's DPI is up to the
+ * config.
+ * カスタム加速関数です。デバイス速度 `i * step`（デバイス単位/ミリ秒）でのポインター速度が
+ * `points[i]` で、その間は libinput が補間します。点は 2〜64 個で各値は 0〜10000、`step` は
+ * 0 より大きく 10000 以下です。この範囲外（または `NaN` を含む）カーブは、ログに警告を出して
+ * 使われません。値をデバイスの DPI に合わせるのは config 側の役目です。
+ */
+export interface InputAccelCurve {
+  step: number;
+  points: number[];
+}
+
+/**
+ * The functions of `accelProfile: "custom"`, one per kind of movement.
+ * `fallback` is used for movement without a function of its own; a device
+ * that has no such movement (scrolling, on some) ignores its function.
+ * `accelProfile: "custom"` の関数で、動きの種類ごとに1つです。`fallback` は自分の関数が
+ * ない動きに使われます。その動きを持たないデバイス（一部のスクロールなど）は無視します。
+ */
+export interface InputCustomAccel {
+  fallback?: InputAccelCurve;
+  /** Pointer motion. / ポインターの移動。 */
+  motion?: InputAccelCurve;
+  /** Scrolling (wheel, touchpad). / スクロール（ホイール、タッチパッド）。 */
+  scroll?: InputAccelCurve;
+}
 export type InputMotionSpace = "logical" | "physical";
 export type InputClickMethod = "buttonAreas" | "clickfinger";
 export type InputScrollMethod = "none" | "twoFinger" | "edge" | "onButtonDown";
@@ -2785,20 +2910,33 @@ export interface KeyboardInputConfig {
    * toggle made with the key. `"restore"` starts with the state the previous
    * session ended with, saved in `$XDG_STATE_HOME/shoji_wm/num-lock`.
    * Read from `input.global` only: all keyboards share one Num Lock state.
-   * Unset: the compositor does not touch Num Lock.
+   * Unset: the session starts with Num Lock off. Either way Caps Lock and
+   * Num Lock stay as they are when the keymap changes.
    * セッション開始時の Num Lock の状態です。この設定を含む config を最初に適用したときに
    * セッションごとに1回だけ設定し、その後の再読み込みやキーボードの追加ではキーで切り替えた
    * 状態を戻しません。`"restore"` は前回のセッション終了時の状態
    * （`$XDG_STATE_HOME/shoji_wm/num-lock` に保存）で開始します。
    * すべてのキーボードが1つの Num Lock の状態を共有するため、`input.global` の値だけを
-   * 読み取ります。未指定の場合、コンポジターは Num Lock に触れません。
+   * 読み取ります。未指定の場合、セッションは Num Lock がオフで始まります。どちらの場合も、
+   * キーマップが変わっても Caps Lock と Num Lock はそのまま残ります。
    */
   numLock?: KeyboardNumLock;
 }
 
 export interface PointerInputConfig {
+  /** Ignored with `accelProfile: "custom"`. / `accelProfile: "custom"` では無視されます。 */
   pointerAccel?: number;
   accelProfile?: InputAccelProfile;
+  /**
+   * The curves of `accelProfile: "custom"`, passed to libinput as they are;
+   * ignored with the other profiles. A device's `customAccel` replaces the
+   * global one as a whole. Without a valid curve, `"custom"` leaves the
+   * device's acceleration as it was.
+   * `accelProfile: "custom"` のカーブで、そのまま libinput に渡されます。ほかのプロファイルでは
+   * 無視されます。デバイスごとの `customAccel` は global のものを丸ごと置き換えます。有効な
+   * カーブが1つもなければ、`"custom"` はデバイスの加速をそのままにします。
+   */
+  customAccel?: InputCustomAccel;
   /**
    * Coordinate space relative pointer motion is interpreted in.
    * Defaults to `"logical"`.
@@ -4111,6 +4249,26 @@ export interface CompositorDefinition {
    * ```
    */
   onDisable(listener: import("./events").RuntimeDisableListener): () => void;
+  /**
+   * Quit ShojiWM and everything running in it, like `shoji_wm --quit`. Call it
+   * from a handler: it throws while the config loads. For the built-in
+   * `Super+Shift+Q`, see `COMPOSITOR.key.builtin`.
+   * ShojiWM とその中で動いているものをすべて終了します（`shoji_wm --quit` と同じ）。
+   * ハンドラーから呼んでください。設定の読み込み中に呼ぶと例外になります。組み込みの
+   * `Super+Shift+Q` については `COMPOSITOR.key.builtin` を参照してください。
+   */
+  quit(): void;
+  /**
+   * Load the config again, like `shoji_wm --reload`. It happens shortly after
+   * the call, and the running config stays if the new one fails. Call it from
+   * a handler: it throws while the config loads. For the built-in
+   * `Super+Shift+R`, see `COMPOSITOR.key.builtin`.
+   * 設定を再読み込みします（`shoji_wm --reload` と同じ）。呼び出しの少しあとに行われ、
+   * 失敗した場合は今の設定が動き続けます。ハンドラーから呼んでください。設定の
+   * 読み込み中に呼ぶと例外になります。組み込みの `Super+Shift+R` については
+   * `COMPOSITOR.key.builtin` を参照してください。
+   */
+  reload(): void;
   preload: PreloadController;
   /**
    * Scene-graph effect assignments: background, per-window, per-layer, per-popup.

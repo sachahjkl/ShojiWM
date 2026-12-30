@@ -62,8 +62,10 @@ use smithay::{
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
         idle_notify::IdleNotifierState,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
+        pointer_gestures::PointerGesturesState,
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
         selection::{
@@ -103,8 +105,8 @@ use crate::runtime_input::{
     snapshot_for_libinput_device,
 };
 use crate::runtime_key_binding::{
-    CompiledRuntimeKeyBinding, RuntimeKeyBindingConfigUpdate, RuntimeKeyBindingEntry,
-    compile_runtime_key_bindings,
+    BuiltinShortcuts, CompiledRuntimeKeyBinding, RuntimeKeyBindingConfigUpdate,
+    RuntimeKeyBindingEntry, compile_runtime_key_bindings,
 };
 use crate::runtime_pointer::{
     RuntimePointerConfigUpdate, RuntimePointerModifier, parse_runtime_pointer_modifier,
@@ -183,6 +185,8 @@ pub struct RuntimeGesturePinchState {
     pub scale: f64,
     /// Began while an input grab was held: the whole gesture goes to the grab.
     pub grabbed: bool,
+    /// The config consumed it: clients get nothing more of this gesture.
+    pub consumed: bool,
 }
 
 /// Per-surface marker tracking whether we have already reinterpreted the cursor
@@ -283,10 +287,10 @@ pub struct ShojiWM {
 
     pub space: Space<Window>,
     /// Every xdg toplevel's window, from `new_toplevel` to `toplevel_destroyed`. The close path
-    /// finds its window here, not in `space`: when a client disconnects, its surfaces die at
-    /// once but `toplevel_destroyed` runs only at the next dispatch, and a `space.refresh()`
-    /// between the two has already dropped the dead window from the space. The window's
-    /// taskbar handles, decoration state and runtime entry must still go.
+    /// finds its window here, not in `space`: a window is dead once its `wl_surface` is, and a
+    /// client may destroy that before the `xdg_toplevel` (or never destroy the latter, and
+    /// exit). A `space.refresh()` between the two has already dropped the dead window from the
+    /// space. The window's taskbar handles, decoration state and runtime entry must still go.
     pub xdg_toplevel_windows: Vec<Window>,
     pub loop_signal: LoopSignal,
     pub loop_handle: LoopHandle<'static, ShojiWM>,
@@ -339,6 +343,7 @@ pub struct ShojiWM {
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_inhibited_surfaces: Vec<WlSurface>,
     pub active_idle_inhibit_labels: Vec<String>,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
     pub session_lock_state: SessionLockManagerState,
     pub session_lock_active: bool,
     /// What every output is cleared to under the scene.
@@ -355,9 +360,9 @@ pub struct ShojiWM {
     /// `stopped` to clients. Keyed by source id.
     pub image_copy_capture_sessions:
         std::collections::HashMap<usize, Vec<smithay::wayland::image_copy_capture::Session>>,
-    /// Live cursor capture sessions, kept for the same reason: dropping one
-    /// stops it. Each is told where the pointer is on its source.
-    pub image_copy_cursor_sessions: Vec<smithay::wayland::image_copy_capture::CursorSession>,
+    /// Live cursor capture sessions. Each is told where the pointer is on its
+    /// source, see `update_cursor_capture_sessions`.
+    pub image_copy_cursor_sessions: Vec<smithay::wayland::image_copy_capture::CursorSessionRef>,
     /// Capture frames the client has requested, waiting to be rendered into
     /// during the next backend frame. Drained per-output / per-toplevel by
     /// the render path.
@@ -540,6 +545,7 @@ pub struct ShojiWM {
     pub runtime_pending_reap: Vec<Child>,
     pub runtime_key_binding_entries: BTreeMap<String, RuntimeKeyBindingEntry>,
     pub runtime_key_bindings: Vec<CompiledRuntimeKeyBinding>,
+    pub runtime_builtin_shortcuts: BuiltinShortcuts,
     /// The held `repeat` binding, if any (see `start_key_binding_repeat`).
     pub key_binding_repeat: Option<crate::input::KeyBindingRepeat>,
     /// The seat keyboard's (rate, delay), which smithay does not read back.
@@ -611,6 +617,8 @@ pub struct ShojiWM {
     pub non_consuming_key_binding_id: Option<String>,
     /// A pointer focus refresh waits in an idle callback.
     pub pointer_focus_refresh_queued: bool,
+    /// A pointer constraint sync waits in an idle callback.
+    pub pointer_constraint_sync_queued: bool,
     /// The lid switch's last state; `None` until one reports.
     pub lid_closed: Option<bool>,
     /// Whether `lid_closed` is the state the switch came up in rather than a
@@ -930,9 +938,10 @@ impl ShojiWM {
         }
     }
 
+    /// A mirror is locked with its source, whose lock surface it shows.
     pub fn session_lock_surface_for_output(&self, output: &Output) -> Option<LockSurface> {
         self.session_lock_surfaces
-            .get(output.name().as_str())
+            .get(crate::output_mirror::content_output(output).name().as_str())
             .cloned()
     }
 
@@ -1090,7 +1099,8 @@ impl ShojiWM {
     }
 
     pub fn configure_session_lock_surfaces(&self) {
-        for output in self.space.outputs() {
+        let outputs = self.space.outputs();
+        for output in outputs.filter(|output| crate::output_mirror::source(output).is_none()) {
             self.configure_session_lock_surface_for_output(output);
         }
     }
@@ -1803,6 +1813,7 @@ impl ShojiWM {
             );
         let idle_notifier_state = IdleNotifierState::new(&dh, event_loop.handle());
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
+        let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         // Smithay's WaylandSurfaceRenderElement multiplies its alpha by the
@@ -1816,6 +1827,7 @@ impl ShojiWM {
         crate::protocols::input_method::InputMethodManagerGlobal::create(&dh);
         crate::protocols::virtual_keyboard::VirtualKeyboardManagerState::new::<Self>(&dh);
         RelativePointerManagerState::new::<Self>(&dh);
+        PointerGesturesState::new::<Self>(&dh);
         PointerConstraintsState::new::<Self>(&dh);
 
         // Data device is responsible for clipboard and drag-and-drop
@@ -1986,6 +1998,7 @@ impl ShojiWM {
             idle_inhibit_manager_state,
             idle_inhibited_surfaces: Vec::new(),
             active_idle_inhibit_labels: Vec::new(),
+            keyboard_shortcuts_inhibit_state,
             session_lock_state,
             // Started locked (a login screen made of the lock screen): only
             // lock surfaces are drawn until a locker locks and unlocks.
@@ -2093,6 +2106,7 @@ impl ShojiWM {
             runtime_pending_reap: Default::default(),
             runtime_key_binding_entries: Default::default(),
             runtime_key_bindings: Vec::new(),
+            runtime_builtin_shortcuts: BuiltinShortcuts::default(),
             key_binding_repeat: None,
             keyboard_repeat_info: (25, 200),
             runtime_window_move_modifier: None,
@@ -2135,6 +2149,7 @@ impl ShojiWM {
             pending_tap_binding_ids: Vec::new(),
             non_consuming_key_binding_id: None,
             pointer_focus_refresh_queued: false,
+            pointer_constraint_sync_queued: false,
             lid_closed: None,
             lid_initial: false,
             lid_switch_initial_until: None,
@@ -2503,9 +2518,8 @@ impl ShojiWM {
 
     /// Insert the compositor's end of the embedded satellite's connection as a
     /// client. Peer credentials would name ShojiWM itself here, so the client
-    /// is marked as the Xwayland bridge directly. Public so tests can stand in
-    /// for the bridge.
-    pub fn insert_embedded_satellite_client(&mut self, stream: UnixStream) {
+    /// is marked as the Xwayland bridge directly.
+    fn insert_embedded_satellite_client(&mut self, stream: UnixStream) {
         self.update_xwayland_refresh_override_from_pointer_or_first("xwayland-bridge-connect");
         let identity = WaylandClientIdentity::embedded_satellite(&stream);
         if let Err(error) = self.display_handle.insert_client(
@@ -3328,6 +3342,15 @@ impl ShojiWM {
                     self.finish_source_pick(id, answer);
                 }
                 HostMessage::StartLocked => self.start_session_locked(),
+                // Both at a quiet point too, and `Quit` only once the loop runs: before that,
+                // it would miss the stop.
+                HostMessage::Quit => {
+                    self.loop_handle.insert_idle(|state| state.shutdown());
+                }
+                HostMessage::Reload => {
+                    self.loop_handle
+                        .insert_idle(|state| state.reload_decoration_runtime());
+                }
                 HostMessage::ClearColor(color) => self.set_clear_color(color),
                 HostMessage::BackgroundEffect(config) => {
                     if self.configured_background_effect != config {
@@ -3789,6 +3812,7 @@ impl ShojiWM {
                                 }),
                                 crate::color::OutputColorMode::Sdr => None,
                             }),
+                        vrr_supported: crate::backend::tty::tty_output_vrr_capable(self, &name),
                         hdmi: self
                             .output_color
                             .get(&name)
@@ -4093,6 +4117,9 @@ impl ShojiWM {
             }
         }
 
+        for output in &outputs {
+            crate::output_mirror::set_source(output, None);
+        }
         for output in disabled_outputs {
             let name = output.name();
             self.space.unmap_output(&output);
@@ -4170,6 +4197,12 @@ impl ShojiWM {
                 self.space.unmap_output(&output);
                 continue;
             };
+            let source_output = self
+                .space
+                .outputs()
+                .find(|candidate| candidate.name() == source_name)
+                .cloned();
+            crate::output_mirror::set_source(&output, source_output.as_ref());
             let source_mode = target_modes.get(&source_name).and_then(|mode| *mode);
             let target_mode = source_mode
                 .and_then(|mode| self.resolve_runtime_output_mirror_mode(&output, mode))
@@ -4194,7 +4227,13 @@ impl ShojiWM {
                 target_scale,
                 Some(source_position),
             );
-            self.create_output_global(&output);
+            // What is on it is the source's: clients have nothing to put there.
+            if self.runtime_output_globals.contains_key(&name) {
+                self.remove_output_global(&output);
+            }
+            // After the outputs of the desktop, so that whoever looks for the
+            // output at a point or of a window finds the source first.
+            self.space.unmap_output(&output);
             self.space.map_output(&output, source_position);
         }
 
@@ -4254,6 +4293,7 @@ impl ShojiWM {
         &mut self,
         update: RuntimeKeyBindingConfigUpdate,
     ) {
+        self.runtime_builtin_shortcuts = update.builtin;
         self.runtime_key_binding_entries = update
             .entries
             .into_iter()
@@ -4887,7 +4927,7 @@ impl ShojiWM {
         crate::backend::tty::fullscreen_window_above_top(
             &self.space,
             &self.window_decorations,
-            self.windows_top_to_bottom(),
+            self.windows_for_output_top_to_bottom(output),
             output.name().as_str(),
             output_geo,
         )
@@ -4908,10 +4948,10 @@ impl ShojiWM {
 
         // When a fullscreen window owns the output, the Top layer drops behind
         // it (Hyprland-style stacking): only Overlay is hit-tested before the
-        // window, and Top falls to the lower set — where the fullscreen window,
-        // covering the whole output, intercepts every hit first. This makes the
-        // Top layer effectively non-interactive while fullscreen, matching what
-        // is rendered.
+        // windows, and Top falls to the lower set. A window that covers the
+        // whole output then takes every hit; one that does not (it animates,
+        // or the config keeps it in its tile) leaves Top the part it does not
+        // cover. The renderers draw the layers in the same order.
         let fullscreen_active = self.output_has_topmost_fullscreen_window(output);
         let (upper_layers, lower_layers): (&[WlrLayer], &[WlrLayer]) = if fullscreen_active {
             (

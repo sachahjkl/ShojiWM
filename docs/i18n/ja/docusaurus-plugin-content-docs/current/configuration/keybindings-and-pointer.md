@@ -20,7 +20,7 @@ COMPOSITOR.key.bind('terminal', 'Super+T', () => {
 | `id` | `string` | 一意な名前（ヘルプ UI に表示）。同じ id で再登録すると上書き。 |
 | `shortcut` | `string` | モディファイア＋キーの記法（例: `"Super+Shift+Left"`） |
 | `handler` | `() => void` | ショートカット発火時に呼ばれる |
-| `options` | `{on?: "press" \| "release", within?: number, transparent?: boolean, nonConsuming?: boolean}` | 発火タイミング。デフォルトは `"press"`。`within` は下の「タップバインド」を参照 |
+| `options` | `{on?: "press" \| "release", within?: number, transparent?: boolean, nonConsuming?: boolean, inhibited?: boolean}` | 発火タイミング。デフォルトは `"press"`。`within` は下の「タップバインド」を参照 |
 
 ### ショートカットの記法
 
@@ -165,21 +165,64 @@ Ctrl+クリックには別のバインドが必要です。キーはハンドラ
 バインドよりも先に `Escape` がそれを閉じるため、`Escape` のバインドは実行されず、
 クライアントにもキーは届きません。
 
+### キーボードを捕まえるクライアント（`inhibited`）
+
+クライアントは、キーボードフォーカスを持っている間すべてのキーを自分に渡すよう
+コンポジターに求めることができます（`zwp_keyboard_shortcuts_inhibitor_v1`）。
+リモートデスクトップ、仮想マシン、Moonlight のようなゲームストリーミングの
+クライアントが、キーボードを捕まえるときに使います。ShojiWM はこの要求を許可します。
+そのクライアントにフォーカスがある間は、`Super+Shift+Q` と `Super+Shift+R` も含めて
+キーバインドも修飾キーのタップも発火せず、キーはクライアントに届きます。残るのは
+VT 切り替え（`Ctrl+Alt+F1`〜`F12`）だけで、マウスで別のウィンドウにフォーカスを
+移すと抑止は終わります。マウスのバインドには影響しません。
+
+`inhibited: true` を付けたバインドは、そのようなクライアントにフォーカスがあっても
+発火するので、キーボードで抜け出す手段にできます。
+
+```ts
+// ランチャーがキーボードフォーカスを取るので、キーもクライアントから離れます。
+COMPOSITOR.key.bind('launcher', 'Super+Space', () => {
+  COMPOSITOR.process.spawn({command: ['fuzzel']});
+}, {inhibited: true});
+```
+
+キーと修飾キーのタップに使え、マウスボタンとホイールでは拒否されます。Rust では
+`KeyBindOptions::new().inhibited()` です。
+
 ### 終了とリロード
 
-`Super+Shift+Q`（終了）と `Super+Shift+R`（設定のリロード）はコンポジター組み込みで、
-設定が壊れていても常に使えます。同じ2つの操作はコマンドラインからも行えるので、
-ステータスバーやスクリプト、独自のキーバインドから呼び出せます。
+`Super+Shift+Q`（終了）と `Super+Shift+R`（設定のリロード）は、コンポジター本体に組み込まれて
+います。`COMPOSITOR.key.builtin` で無効にでき、同じ操作をハンドラーから行う
+`COMPOSITOR.quit()` と `COMPOSITOR.reload()` もあります。たとえば、別のキーで終了するには
+次のように書きます。
+
+```ts
+COMPOSITOR.key.builtin = {
+  quit: false, // Super+Shift+Q
+  reload: true, // Super+Shift+R
+};
+COMPOSITOR.key.bind('quit', 'Super+Ctrl+Q', () => COMPOSITOR.quit());
+```
+
+- `false` にしない限り、どちらも有効です。デフォルト設定では、見つけやすいように両方を
+  明示しています。
+- 無効にしたキーは普通のキーになり、自分のバインドやフォーカス中のウィンドウに届きます。
+- 起動時に設定を読み込めなかった場合は、どちらも有効です。
+- クライアントが[キーボードを捕まえている](#キーボードを捕まえるクライアントinhibited)間と、
+  ロック画面では使えません。[入力グラブ](#入力グラブ)中は、有効にしているものだけ使えます。
+- `reload: false` の場合、リロードに失敗すると今の設定が動き続けるため、無効のままです。
+  修正したあとは、端末で `shoji_wm --reload` を実行して反映してください。
+- `COMPOSITOR.quit()` と `COMPOSITOR.reload()` は、設定の読み込み中に呼ぶと例外になります。
+  ハンドラーから呼んでください。
+
+Rust では `COMPOSITOR.key.set_builtin(BuiltinShortcuts { .. })`、`COMPOSITOR.quit()`、
+`COMPOSITOR.reload()` です。
+
+同じ操作はコマンドラインからも行えるので、ステータスバーやスクリプトから呼び出せます。
 
 ```sh
 shoji_wm --quit     # または -q
 shoji_wm --reload   # または -r
-```
-
-```ts
-COMPOSITOR.key.bind('reload', 'Super+Ctrl+R', () => {
-  COMPOSITOR.process.spawn({command: ['shoji_wm', '--reload']});
-});
 ```
 
 コマンドは `SHOJIWM_SOCKET` が指すソケット経由で実行中のコンポジターに伝わります。

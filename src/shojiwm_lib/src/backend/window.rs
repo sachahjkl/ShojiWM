@@ -395,7 +395,9 @@ fn region_bounds_within_layer(
 pub fn layer_surfaces_for_output(
     output: &smithay::output::Output,
 ) -> (Vec<LayerSurface>, Vec<LayerSurface>) {
-    let map = layer_map_for_output(output);
+    // A mirror shows the layers of its source.
+    let output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&output);
     let ordered = |layers: &[WlrLayer]| -> Vec<LayerSurface> {
         layers
             .iter()
@@ -413,38 +415,10 @@ pub fn layer_surfaces_on(
     output: &smithay::output::Output,
     kinds: &[WlrLayer],
 ) -> Vec<LayerSurface> {
-    let map = layer_map_for_output(output);
+    // A mirror shows the layers of its source.
+    let output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&output);
     kinds
-        .iter()
-        .flat_map(|layer| map.layers_on(*layer).rev().cloned())
-        .filter(layer_surface_is_mapped)
-        .collect()
-}
-
-/// Layer surfaces ordered for the dedicated popup pass.
-///
-/// Render-element vectors are front-to-back in ShojiWM, so an overlay popup
-/// precedes top, bottom, and background layer popups. Keeping this separate
-/// from the parent-layer passes is important for `zwlr_layer_surface_v1.get_popup`:
-/// a tooltip belonging to a Bottom-layer bar must still appear above regular
-/// toplevel windows.
-pub fn layer_surfaces_for_popup_pass(
-    output: &smithay::output::Output,
-    overlay_only: bool,
-) -> Vec<LayerSurface> {
-    let map = layer_map_for_output(output);
-    let layer_kinds: &[WlrLayer] = if overlay_only {
-        &[WlrLayer::Overlay]
-    } else {
-        &[
-            WlrLayer::Overlay,
-            WlrLayer::Top,
-            WlrLayer::Bottom,
-            WlrLayer::Background,
-        ]
-    };
-
-    layer_kinds
         .iter()
         .flat_map(|layer| map.layers_on(*layer).rev().cloned())
         .filter(layer_surface_is_mapped)
@@ -495,7 +469,9 @@ where
     R: Renderer + ImportAll,
     R::TextureId: Clone + 'static,
 {
-    let map = layer_map_for_output(output);
+    // A mirror shows the layers of its source.
+    let output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&output);
     map.layer_geometry(layer_surface)
         .map(|geo| (geo.loc - layer_surface.geometry().loc, layer_surface))
         .into_iter()
@@ -545,7 +521,9 @@ where
     R: Renderer + ImportAll,
     R::TextureId: Clone + 'static,
 {
-    let map = layer_map_for_output(output);
+    // A mirror shows the layers of its source.
+    let output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&output);
     map.layer_geometry(layer_surface)
         .map(|geo| (geo.loc - layer_surface.geometry().loc, layer_surface))
         .into_iter()
@@ -625,7 +603,9 @@ where
     R: Renderer + ImportAll,
     R::TextureId: Clone + 'static,
 {
-    let map = layer_map_for_output(output);
+    // A mirror shows the layers of its source.
+    let output = crate::output_mirror::content_output(output);
+    let map = layer_map_for_output(&output);
     let Some(geo) = map.layer_geometry(layer_surface) else {
         return Vec::new();
     };
